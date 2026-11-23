@@ -51,6 +51,22 @@ pub fn normalise(raw: &str) -> String {
         .collect()
 }
 
+/// Digits the reader saw after the read's first letter, leaving out `0` and
+/// `1`, which a reader gives for `o` and `l` (`w00l` is `wool`). A leading
+/// line number comes before any letter and does not count.
+pub(crate) fn digits_among_letters(raw: &str) -> usize {
+    raw.chars()
+        .skip_while(|c| !c.is_alphabetic())
+        .filter(|c| c.is_ascii_digit() && !matches!(c, '0' | '1'))
+        .count()
+}
+
+/// A read with this many digits among its letters is not a misread word:
+/// it is a code such as a fingerprint line, and stripping its digits to
+/// test the letters left would find a list word in `05f8501b` (`fb`, near
+/// `fan`).
+pub(crate) const CODE_DIGITS: usize = 2;
+
 /// Weighted edit distance from the raw read to the word.
 pub fn distance(raw: &str, word: &str, w: &Weights) -> f32 {
     let raw: Vec<char> = raw.chars().collect();
@@ -146,13 +162,28 @@ pub(crate) fn near_list_evidence(raw: &str, w: &Weights) -> NearListEvidence {
         normalized: read,
         witness,
         // Preserve the exact-word shortcut even for diagnostic custom weights.
-        within_budget: exact.is_some() || witness.is_some_and(|(_, d)| d <= w.budget),
+        within_budget: digits_among_letters(raw) < CODE_DIGITS
+            && (exact.is_some() || witness.is_some_and(|(_, d)| d <= w.budget)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fingerprint_line_is_not_near_the_list_though_its_letters_are() {
+        for code in ["05f8501b", "cc22f3a0", "750ff812", "fedi2a7f"] {
+            assert!(!near_list(code, &CURRENT), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_line_number_or_one_misread_letter_keeps_a_word_near_the_list() {
+        for read in ["1.Sport", "12.Shine", "7 clarify", "c1arify", "fl0at", "w00l", "sch001"] {
+            assert!(near_list(read, &CURRENT), "{read}");
+        }
+    }
 
     #[test]
     fn empty_read_is_rejected_independently_of_distance_weights() {

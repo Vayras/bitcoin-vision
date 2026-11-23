@@ -260,8 +260,9 @@ impl Selection {
         let near = proximity.as_ref().is_some_and(|p| p.within_budget);
         let needs_confirmation = proximity.is_some() && !near;
         let confirmed = needs_confirmation.then(|| self.verdict() == Verdict::Accept);
-        // A read too long to be a list word, or carrying more than one word,
-        // is not one however sure the classifier is: the classifier has 2048
+        // A read too long to be a list word, carrying more than one word, or
+        // holding a code's digits among its letters is not one however sure
+        // the classifier is: the classifier has 2048
         // words and must answer with one of them, so its confidence on a
         // printed `Wallet name` says nothing about whether that is a word. It
         // applies only past the near-list budget — a misspelling or a split
@@ -273,8 +274,10 @@ impl Selection {
                 .split_whitespace()
                 .filter(|part| part.chars().any(char::is_alphabetic))
                 .count();
-            json!({"letters":letters, "alpha_tokens":tokens,
-                "longest_list_word":LONGEST_WORD, "possible":letters <= LONGEST_WORD && tokens <= 1})
+            let digits = super::digits_among_letters(text);
+            json!({"letters":letters, "alpha_tokens":tokens, "digits_among_letters":digits,
+                "longest_list_word":LONGEST_WORD,
+                "possible":letters <= LONGEST_WORD && tokens <= 1 && digits < super::CODE_DIGITS})
         });
         let impossible = shape
             .as_ref()
