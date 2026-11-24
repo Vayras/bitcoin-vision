@@ -17,42 +17,54 @@ use crate::page_frame::WritingFrame;
 /// card's heading sits under half a row above its first line. A box beside
 /// or within the list is never excluded, so a real word whose label was
 /// missed keeps its place.
+///
+/// The 1 may itself be a misread 2, with the real first word unlabelled
+/// above it. So nothing is excluded unless the phrase's other candidates
+/// still fill every number the run reaches: a box the phrase needs for its
+/// count is not a heading.
 pub(super) fn above_numbered_list(
     quads: &[&Quad],
     unanchored: &[bool],
+    candidates: &[bool],
     numbering: &Numbering,
     writing: WritingFrame,
 ) -> Vec<bool> {
-    let top = |q: &Quad| {
-        writing
-            .project(q)
-            .0
-            .iter()
-            .map(|p| p.1)
-            .fold(f32::INFINITY, f32::min)
+    let none = vec![false; quads.len()];
+    let (top, bottom) = (
+        |q: &Quad| {
+            writing
+                .project(q)
+                .0
+                .iter()
+                .map(|p| p.1)
+                .fold(f32::INFINITY, f32::min)
+        },
+        |q: &Quad| {
+            writing
+                .project(q)
+                .0
+                .iter()
+                .map(|p| p.1)
+                .fold(f32::NEG_INFINITY, f32::max)
+        },
+    );
+    let Numbering::Held { numbers, count, .. } = numbering else {
+        return none;
     };
-    let bottom = |q: &Quad| {
-        writing
-            .project(q)
-            .0
-            .iter()
-            .map(|p| p.1)
-            .fold(f32::NEG_INFINITY, f32::max)
-    };
-    let first = match numbering {
-        Numbering::Held { numbers, .. } => numbers
-            .iter()
-            .position(|&n| n == Some(1))
-            .map(|k| (numbers, k)),
-        Numbering::None => None,
-    };
-    let Some((numbers, first)) = first else {
-        return vec![false; quads.len()];
+    let Some(first) = numbers.iter().position(|&n| n == Some(1)) else {
+        return none;
     };
     let list_top = top(quads[first]);
-    (0..quads.len())
+    let above: Vec<bool> = (0..quads.len())
         .map(|k| numbers[k].is_none() && unanchored[k] && bottom(quads[k]) < list_top)
-        .collect()
+        .collect();
+    let left = (0..quads.len())
+        .filter(|&k| candidates[k] && !above[k])
+        .count();
+    if left < *count as usize {
+        return none;
+    }
+    above
 }
 
 #[cfg(test)]
@@ -76,12 +88,8 @@ mod tests {
     fn run(ys: &[f32], numbers: Vec<Option<u32>>) -> Vec<bool> {
         let quads: Vec<Quad> = ys.iter().map(|&y| line(y)).collect();
         let refs: Vec<&Quad> = quads.iter().collect();
-        above_numbered_list(
-            &refs,
-            &vec![true; ys.len()],
-            &held(numbers),
-            WritingFrame::Local,
-        )
+        let all = vec![true; ys.len()];
+        above_numbered_list(&refs, &all, &all, &held(numbers), WritingFrame::Local)
     }
 
     #[test]
@@ -99,6 +107,22 @@ mod tests {
             &[100., 150., 200., 250.],
             vec![Some(1), None, Some(3), Some(4)],
         );
+        assert_eq!(above, [false; 4]);
+    }
+
+    /// The real first word lost its label and the second's reads as 1:
+    /// the run holds 1, 3 and 4 and still counts four words, so the box over
+    /// the misread 1 is needed and stays.
+    #[test]
+    fn a_first_word_over_a_misread_one_is_kept_for_the_count() {
+        let mut numbering = held(vec![None, Some(1), Some(3), Some(4)]);
+        if let Numbering::Held { missing, .. } = &mut numbering {
+            *missing = vec![2];
+        }
+        let quads: Vec<Quad> = [60., 100., 150., 200.].iter().map(|&y| line(y)).collect();
+        let refs: Vec<&Quad> = quads.iter().collect();
+        let all = [true; 4];
+        let above = above_numbered_list(&refs, &all, &all, &numbering, WritingFrame::Local);
         assert_eq!(above, [false; 4]);
     }
 
@@ -124,6 +148,7 @@ mod tests {
         let above = above_numbered_list(
             &refs,
             &[false, true, true],
+            &[true; 3],
             &held(vec![None, Some(1), Some(2)]),
             WritingFrame::Local,
         );
