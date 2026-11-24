@@ -30,6 +30,7 @@ mod decisions;
 mod direction_tests;
 mod evidence;
 mod grid;
+mod heading;
 #[doc(hidden)]
 pub mod history;
 mod labels;
@@ -1708,6 +1709,12 @@ fn read_words_inner(
         eprintln!("trace columns={column_order:?} rows={row_order:?}");
     }
     let numbering = labelled.numbering(&column_order, &row_order);
+    let above_list = heading::above_numbered_list(
+        &prepared.iter().map(|p| &p.quad).collect::<Vec<_>>(),
+        &prepared.iter().map(|p| p.cell.is_none()).collect::<Vec<_>>(),
+        &numbering,
+        reader.writing,
+    );
     let Labelled {
         evidence,
         label_box,
@@ -1727,7 +1734,7 @@ fn read_words_inner(
             });
         // a box left out by the group — a number on its own, or far
         // from the phrase — stays out; the box's own trim can only add
-        let excluded = label_box[k] || far[k] || grid_excluded[k].is_some();
+        let excluded = label_box[k] || far[k] || grid_excluded[k].is_some() || above_list[k];
         DecisionTrace::push(&mut p.decisions, || {
             serde_json::json!({
             "rule":"grid_exclusion", "status":"evaluated", "reason":grid_excluded[k],
@@ -1735,6 +1742,10 @@ fn read_words_inner(
             "literal_alpha_tokens":p.read.as_ref().map(|r|r.text.split_whitespace().filter(|s|s.chars().any(char::is_alphabetic)).count()),
             "prose_min_tokens":2,"wide_line_ratio":1.5,"uncertainty_rows":0.5,
             "top_prose_uncertainty_rows":0.0,"below_end_requires_prose_or_wide_line":true})
+        });
+        DecisionTrace::push(&mut p.decisions, || {
+            serde_json::json!({"rule":"above_numbered_list", "status":"evaluated",
+                "excluded":above_list[k], "bound":"top_of_word_numbered_1"})
         });
         let mut owned = std::mem::take(&mut observations[k]);
         let (narrowed_box, trim_stray) = cuts::apply(
@@ -1772,7 +1783,7 @@ fn read_words_inner(
             owned,
         )?;
         word.label = label_read[k].take();
-        word.apart = far[k] || grid_excluded[k].is_some();
+        word.apart = far[k] || grid_excluded[k].is_some() || above_list[k];
         word.column_rank = k;
         word.row_rank = row_rank[columns[k]];
         progress.settled(k, &word);

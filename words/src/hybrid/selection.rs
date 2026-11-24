@@ -274,10 +274,10 @@ impl Selection {
                 .split_whitespace()
                 .filter(|part| part.chars().any(char::is_alphabetic))
                 .count();
-            let digits = super::digits_among_letters(text);
-            json!({"letters":letters, "alpha_tokens":tokens, "digits_among_letters":digits,
+            let code = super::reads_as_code(text);
+            json!({"letters":letters, "alpha_tokens":tokens, "code":code,
                 "longest_list_word":LONGEST_WORD,
-                "possible":letters <= LONGEST_WORD && tokens <= 1 && digits < super::CODE_DIGITS})
+                "possible":letters <= LONGEST_WORD && tokens <= 1 && !code})
         });
         let impossible = shape
             .as_ref()
@@ -750,6 +750,19 @@ mod tests {
         // A near read is never asked: a misspelling or a split read of a real
         // word is within the budget and keeps its place whatever its length.
         assert!(choose(Some("welcomee"), None, &[("welcome", 0.99)]).word_like());
+    }
+
+    /// A fingerprint line is read as written, and the classifier still names
+    /// a word for it. In letters and digits or in digits alone it is a code,
+    /// and confidence does not make it a word; a line number read alone is
+    /// left to the cell its box sits in.
+    #[test]
+    fn a_fingerprint_code_is_not_a_word_however_confident() {
+        let confident =
+            |text: &str| choose(Some(text), None, &[("coffee", 0.99), ("exit", 0.001)]);
+        assert!(!confident("cc22f3a0").word_like());
+        assert!(!confident("75081243").word_like());
+        assert!(confident("c0ffee").word_like());
     }
 
     #[test]
