@@ -119,6 +119,7 @@ pub mod wordsheet;
 #[cfg(not(any(feature = "research", feature = "print")))]
 mod wordsheet;
 
+pub mod healing;
 pub mod output;
 mod report;
 pub use report::DecisionFile;
