@@ -1595,7 +1595,7 @@ fn read_words_inner(
     progress.checking();
 
     // the labels over the group, then the fit
-    let word_like: Vec<bool> = prepared
+    let (word_like, sure): (Vec<bool>, Vec<bool>) = prepared
         .iter_mut()
         .map(|p| {
             select(
@@ -1609,11 +1609,13 @@ fn read_words_inner(
                 DecisionTrace::push(&mut p.decisions, || serde_json::json!({
                     "rule":"cell_eligibility","status":"evaluated","recognition_word_like":recognised,
                     "geometry_supported":p.cell.is_some(),"eligible":recognised||p.cell.is_some()}));
-                recognised || p.cell.is_some()
+                (recognised || p.cell.is_some(), recognised && !s.check())
             })
             .map_err(|e| format!("word eligibility: {e}"))
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
     let candidates: Vec<Candidate> = prepared
         .iter()
         .zip(&word_like)
@@ -1680,7 +1682,7 @@ fn read_words_inner(
             eligible
         })
         .collect();
-    let far = crate::region::apart_in_observed(&layout, &region_words, |k, event| {
+    let far = crate::region::apart_in_observed(&layout, &region_words, &sure, |k, event| {
         DecisionTrace::push(&mut prepared[k].decisions, event);
     });
     let unplaced: Vec<bool> = (0..n)

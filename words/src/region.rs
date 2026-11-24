@@ -3,7 +3,10 @@
 //! — a keyboard's key caps under the page, a label on the desk — are
 //! not the phrase's, however well they read. The words are clustered
 //! by reach, the largest cluster is the phrase, and a small cluster
-//! apart from it is left out, to be put back by hand.
+//! apart from it is left out, to be put back by hand — except a word read
+//! with confidence whose left edge lines up with one of the phrase's: a
+//! list word beyond a gap the detector left, where a heading is centred
+//! over the list and a key cap or label rarely reads as a sure word.
 
 #[cfg(any(test, feature = "research"))]
 use crate::detect::Quad;
@@ -15,7 +18,12 @@ pub use crate::layout::{COLUMN_REACH, ROW_REACH};
 /// than one third of the largest component's observations.
 pub const APART_AT_MOST: usize = 3;
 
+/// A sure word apart from the phrase is kept when its left edge is within
+/// this many median word heights of the left edge of one of the phrase's.
+pub const ALIGNED_WITHIN: f32 = 1.0;
+
 /// Compatibility entry point; the page pipeline shares an existing layout.
+/// Geometry alone: no box is taken as a sure word.
 #[cfg(any(test, feature = "research"))]
 pub fn apart(quads: &[Quad], eligible: &[bool]) -> Vec<bool> {
     apart_in(&PageLayout::new(quads), eligible)
@@ -24,16 +32,30 @@ pub fn apart(quads: &[Quad], eligible: &[bool]) -> Vec<bool> {
 /// Region exclusion using the stage's shared geometric evidence.
 #[cfg(any(test, feature = "research"))]
 pub fn apart_in(layout: &PageLayout, eligible: &[bool]) -> Vec<bool> {
-    apart_in_observed(layout, eligible, |_, _| {})
+    apart_in_observed(layout, eligible, &vec![false; eligible.len()], |_, _| {})
 }
 
+/// `sure` marks the boxes read as a list word with confidence; one of them
+/// in a small group apart is kept when it lines up with the phrase.
 pub(crate) fn apart_in_observed(
     layout: &PageLayout,
     eligible: &[bool],
+    sure: &[bool],
     mut record: impl FnMut(usize, &dyn Fn() -> serde_json::Value),
 ) -> Vec<bool> {
     let (groups, height) = layout.reach_groups_with_scale(eligible);
     let main = groups.iter().map(Vec::len).max().unwrap_or(0);
+    let lefts: Vec<f32> = groups
+        .iter()
+        .find(|g| g.len() == main)
+        .into_iter()
+        .flatten()
+        .map(|&j| layout.observation_bounds(j)[0])
+        .collect();
+    let aligned = |i: usize| {
+        let left = layout.observation_bounds(i)[0];
+        height.is_some_and(|h| lefts.iter().any(|&l| (l - left).abs() <= ALIGNED_WITHIN * h))
+    };
     let mut out = vec![false; eligible.len()];
     for (i, &enabled) in eligible.iter().enumerate() {
         if !enabled {
@@ -44,8 +66,10 @@ pub(crate) fn apart_in_observed(
         }
     }
     for group in groups {
-        let apart = group.len() <= APART_AT_MOST && 3 * group.len() < main;
+        let small = group.len() <= APART_AT_MOST && 3 * group.len() < main;
         for &i in &group {
+            let lined_up = small && sure[i] && aligned(i);
+            let apart = small && !lined_up;
             out[i] = apart;
             record(i, &|| {
                 serde_json::json!({"rule":"region_exclusion", "status":"evaluated",
@@ -57,6 +81,7 @@ pub(crate) fn apart_in_observed(
                 "group_bounds":group.iter().map(|&j| layout.observation_bounds(j)).collect::<Vec<_>>(),
                 "group_size":group.len(), "largest_group_size":main, "max_excluded_size":APART_AT_MOST,
                 "size_multiplier":3, "comparison":"group_size <= max_excluded_size and size_multiplier * group_size < largest_group_size",
+                "sure_word":sure[i], "aligned_within_heights":ALIGNED_WITHIN, "kept_lined_up":lined_up,
                 "apart":apart})
             });
         }
@@ -116,6 +141,49 @@ mod tests {
             }
         }
         assert!(apart(&quads, &[true; 12]).iter().all(|&a| !a));
+    }
+
+    fn sure_apart(quads: &[Quad], sure: &[bool]) -> Vec<bool> {
+        apart_in_observed(&PageLayout::new(quads), &vec![true; quads.len()], sure, |_, _| {})
+    }
+
+    /// The first column's top word, two missing rows above the rest, and
+    /// a heading centred over the column at the same height.
+    fn gap_above_first_column() -> Vec<Quad> {
+        let mut quads: Vec<Quad> = phrase().into_iter().skip(1).collect();
+        quads.push(word(900.0, 250.0));
+        quads.push(word(1150.0, 250.0 - 260.0));
+        quads
+    }
+
+    #[test]
+    fn a_sure_word_beyond_a_gap_lined_up_with_its_column_is_kept() {
+        let quads = gap_above_first_column();
+        let n = quads.len();
+        let mut sure = vec![true; n];
+        assert!(!sure_apart(&quads, &sure)[n - 2]);
+        sure[n - 2] = false;
+        assert!(sure_apart(&quads, &sure)[n - 2]);
+    }
+
+    #[test]
+    fn a_heading_over_the_list_and_a_fingerprint_below_stay_out_however_sure() {
+        let mut quads = phrase();
+        quads.push(word(1350.0, 400.0));
+        quads.push(word(1150.0, 3200.0));
+        let n = quads.len();
+        let out = sure_apart(&quads, &vec![true; n]);
+        assert!(out[n - 2] && out[n - 1]);
+        assert!(out[..12].iter().all(|&a| !a));
+    }
+
+    #[test]
+    fn key_caps_lined_up_but_unsure_stay_out() {
+        let mut quads = phrase();
+        quads.push(word(900.0, 20.0));
+        let mut sure = vec![true; quads.len()];
+        sure[12] = false;
+        assert!(sure_apart(&quads, &sure)[12]);
     }
 
     #[test]

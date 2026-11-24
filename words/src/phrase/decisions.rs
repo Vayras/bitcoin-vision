@@ -211,7 +211,7 @@ mod tests {
             eligible[main + 3] = false;
             let plain = crate::region::apart_in(&layout, &eligible);
             let mut traces = vec![Some(DecisionTrace::default()); quads.len()];
-            let traced = crate::region::apart_in_observed(&layout, &eligible, |i, make| {
+            let traced = crate::region::apart_in_observed(&layout, &eligible, &vec![false; quads.len()], |i, make| {
                 DecisionTrace::push(&mut traces[i], make)
             });
             assert_eq!(plain, traced);
@@ -235,6 +235,7 @@ mod tests {
                 crate::region::apart_in_observed(
                     &layout,
                     &eligible,
+                    &vec![false; quads.len()],
                     |_, make| DecisionTrace::push(&mut None, make)
                 )
             );
