@@ -260,9 +260,11 @@ impl Selection {
         let near = proximity.as_ref().is_some_and(|p| p.within_budget);
         let needs_confirmation = proximity.is_some() && !near;
         let confirmed = needs_confirmation.then(|| self.verdict() == Verdict::Accept);
-        // A read too long to be a list word, carrying more than one word, or
-        // holding a code's digits among its letters is not one however sure
-        // the classifier is: the classifier has 2048
+        // A read with no letters, too long to be a list word, carrying more
+        // than one word, or holding a code's digits among its letters is not
+        // one however sure the classifier is. One letter past the longest
+        // word is allowed, the length a glyph read as two gives (cl for d,
+        // rn for m): the classifier has 2048
         // words and must answer with one of them, so its confidence on a
         // printed `Wallet name` says nothing about whether that is a word. It
         // applies only past the near-list budget — a misspelling or a split
@@ -277,7 +279,7 @@ impl Selection {
             let code = super::reads_as_code(text);
             json!({"letters":letters, "alpha_tokens":tokens, "code":code,
                 "longest_list_word":LONGEST_WORD,
-                "possible":letters <= LONGEST_WORD && tokens <= 1 && !code})
+                "possible":(1..=LONGEST_WORD + 1).contains(&letters) && tokens <= 1 && !code})
         });
         let impossible = shape
             .as_ref()
@@ -763,6 +765,22 @@ mod tests {
         assert!(!confident("cc22f3a0").word_like());
         assert!(!confident("75081243").word_like());
         assert!(confident("c0ffee").word_like());
+    }
+
+    /// A d read as cl makes a seven-letter word nine letters, past the
+    /// near-list budget; a classifier sure of the word keeps it. Ten letters,
+    /// two words or no letters at all are no word however sure it is.
+    #[test]
+    fn one_glyph_read_as_two_keeps_a_word_the_classifier_is_sure_of() {
+        let sure = |text: &str, word: &'static str| {
+            choose(Some(text), None, &[(word, 0.99999), ("exit", 0.000001)])
+        };
+        assert!(sure("tocldller", "toddler").word_like());
+        assert!(sure("clistance", "distance").word_like());
+        assert!(!sure("Passphrase", "purpose").word_like());
+        assert!(!sure("Wallet name", "wall").word_like());
+        assert!(!sure("7d17c4e3", "dutch").word_like());
+        assert!(!sure("", "oil").word_like());
     }
 
     #[test]
