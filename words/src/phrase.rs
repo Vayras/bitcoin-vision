@@ -1712,7 +1712,6 @@ fn read_words_inner(
     let above_list = heading::above_numbered_list(
         &prepared.iter().map(|p| &p.quad).collect::<Vec<_>>(),
         &prepared.iter().map(|p| p.cell.is_none()).collect::<Vec<_>>(),
-        &unplaced.iter().map(|u| !u).collect::<Vec<_>>(),
         &numbering,
         reader.writing,
     );
