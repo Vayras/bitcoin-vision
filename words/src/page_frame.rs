@@ -1,7 +1,7 @@
 //! One computational writing frame for a uniformly written page.
 //!
-//! Geometry establishes an axis, not upright polarity. The largest valid raw
-//! text rectangle owns the axis; resolve its polarity once and use that same
+//! Geometry establishes an axis, not upright polarity. The detected text
+//! rectangles agree on the axis; resolve its polarity once and use that same
 //! direction for words, labels, layout and later repair reads. The resolver
 //! prefers known photo-up and only reads the anchor when that is inconclusive.
 //! It never calls a detector or alters canonical pixels.
@@ -110,7 +110,11 @@ pub struct Anchor {
 /// Evidence establishing the axis, including explicit geometric fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AxisEvidence {
-    /// The largest valid rectangle supplies its long-side axis.
+    /// At least [`MIN_SUPPORT`] rectangles agree on the axis; the largest of
+    /// them supplies it.
+    AgreedRectangles,
+    /// Too few rectangles agree, so the largest valid one supplies its
+    /// long-side axis.
     LargestRectangle,
     /// The anchor is numerically square, so canonical horizontal is the fallback.
     SquareAnchor,
@@ -122,6 +126,7 @@ impl AxisEvidence {
     /// Stable diagnostic reason; neither fallback claims a measured direction.
     pub fn reason(self) -> &'static str {
         match self {
+            Self::AgreedRectangles => "agreed_rectangles",
             Self::LargestRectangle => "largest_rectangle",
             Self::SquareAnchor => "square_anchor_canonical_horizontal",
             Self::NoValidDetections => "no_valid_detections_canonical_horizontal",
@@ -129,10 +134,16 @@ impl AxisEvidence {
     }
 }
 
-/// An undirected page axis. No OCR result or per-region longest-side vote enters it.
+/// Rectangles whose long sides lie within this many degrees agree on an axis.
+pub const AGREE_DEGREES: f32 = 15.;
+/// An axis is taken by agreement only when this many rectangles support it.
+pub const MIN_SUPPORT: usize = 3;
+
+/// An undirected page axis. No OCR result enters it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageAxis {
-    /// The largest valid raw rectangle, or none on empty/degenerate input.
+    /// The largest valid raw rectangle along the axis, or none on
+    /// empty/degenerate input.
     pub anchor: Option<Anchor>,
     /// Whether the axis was measured or fell back to canonical horizontal.
     pub evidence: AxisEvidence,
@@ -142,30 +153,68 @@ pub struct PageAxis {
 
 impl PageAxis {
     stage! {
-        /// Select greatest minimum-rectangle area, breaking exact ties by lowest
-        /// original detector index. Invalid entries do not renumber later sources.
+        /// Each valid rectangle votes for its long-side axis with its area,
+        /// capped at the median area so that no single box — a column of
+        /// printed numbers detected as one, or two words merged — outweighs a
+        /// typical word. The axis with the most capped weight within
+        /// [`AGREE_DEGREES`] wins, ties to more supporters, then to the
+        /// photo's own horizontal, then to the lowest detector index. With
+        /// fewer than [`MIN_SUPPORT`] supporters the largest rectangle's axis
+        /// stands. The anchor is the largest rectangle on the chosen axis,
+        /// ties to the lowest index; invalid entries do not renumber sources.
         pub fn from_detections(quads: &[Quad]) -> Self {
-            let mut anchor: Option<Anchor> = None;
-            for (source_id, quad) in quads.iter().enumerate() {
-                if !valid_quad(quad) {
-                    continue;
-                }
-                let rectangle = frame_of(quad);
-                if !valid_frame(rectangle) {
-                    continue;
-                }
-                let area = |f: Frame| f64::from(f.w) * f64::from(f.h);
-                if anchor
-                    .as_ref()
-                    .is_none_or(|a| area(rectangle) > area(a.rectangle))
-                {
-                    anchor = Some(Anchor {
+            let area = |f: &Frame| f64::from(f.w) * f64::from(f.h);
+            let valid: Vec<(usize, &Quad, Frame)> = quads
+                .iter()
+                .enumerate()
+                .filter(|(_, quad)| valid_quad(quad))
+                .map(|(source_id, quad)| (source_id, quad, frame_of(quad)))
+                .filter(|(_, _, rectangle)| valid_frame(*rectangle))
+                .collect();
+            let largest = |among: &mut dyn Iterator<Item = &(usize, &Quad, Frame)>| {
+                among
+                    .fold(None::<&(usize, &Quad, Frame)>, |best, c| match best {
+                        Some(b) if area(&c.2) <= area(&b.2) => Some(b),
+                        _ => Some(c),
+                    })
+                    .map(|&(source_id, quad, rectangle)| Anchor {
                         source_id,
                         quad: quad.clone(),
                         rectangle,
-                    });
-                }
-            }
+                    })
+            };
+            let mut areas: Vec<f64> = valid.iter().map(|(_, _, r)| area(r)).collect();
+            areas.sort_by(f64::total_cmp);
+            let cap = areas.get(areas.len() / 2).copied().unwrap_or(0.);
+            let apart = |a: f32, b: f32| {
+                let d = (a - b).rem_euclid(180.);
+                d.min(180. - d)
+            };
+            let agreed = valid
+                .iter()
+                .filter(|(_, _, r)| !square(r))
+                .map(|(_, _, r)| {
+                    let supporters: Vec<_> = valid
+                        .iter()
+                        .filter(|(_, _, s)| !square(s) && apart(s.angle, r.angle) <= AGREE_DEGREES)
+                        .collect();
+                    let weight: f64 = supporters.iter().map(|(_, _, s)| area(s).min(cap)).sum();
+                    (weight, supporters)
+                })
+                .enumerate()
+                .max_by(|(i, (wa, sa)), (j, (wb, sb))| {
+                    let tilt = |k: usize| apart(valid[k].2.angle, 0.);
+                    wa.total_cmp(wb)
+                        .then(sa.len().cmp(&sb.len()))
+                        .then(tilt(*j).total_cmp(&tilt(*i)))
+                        .then(j.cmp(i))
+                })
+                .map(|(_, (_, supporters))| supporters)
+                .filter(|supporters| supporters.len() >= MIN_SUPPORT);
+            let (anchor, agreement) = match agreed {
+                Some(supporters) => (largest(&mut supporters.into_iter()), true),
+                None => (largest(&mut valid.iter()), false),
+            };
             let Some(a) = &anchor else {
                 return Self {
                     anchor,
@@ -174,15 +223,15 @@ impl PageAxis {
                     origin: (0., 0.),
                 };
             };
-            // Only floating-point indistinguishability, not an aspect-ratio heuristic
-            // or a reason to hunt for a different anchor. Keep the requested largest.
-            let square = (a.rectangle.w - a.rectangle.h).abs() <= 8. * f32::EPSILON * a.rectangle.w;
+            let square = square(&a.rectangle);
             let angle = if square { 0. } else { a.rectangle.angle };
             let origin = (a.rectangle.cx, a.rectangle.cy);
             Self {
                 anchor,
                 evidence: if square {
                     AxisEvidence::SquareAnchor
+                } else if agreement {
+                    AxisEvidence::AgreedRectangles
                 } else {
                     AxisEvidence::LargestRectangle
                 },
@@ -276,6 +325,12 @@ impl Direction {
     }
 }
 
+/// Only floating-point indistinguishability, not an aspect-ratio heuristic: a
+/// square rectangle has no long side to vote with.
+fn square(f: &Frame) -> bool {
+    (f.w - f.h).abs() <= 8. * f32::EPSILON * f.w
+}
+
 fn valid_frame(f: Frame) -> bool {
     [f.cx, f.cy, f.w, f.h, f.angle]
         .iter()
@@ -324,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn largest_area_not_longest_width_and_ties_keep_original_source_id() {
+    fn the_anchor_is_the_largest_area_not_longest_width_and_ties_keep_original_source_id() {
         let invalid = Quad([(f32::NAN, 0.); 4]);
         let quads = [
             invalid,
@@ -336,7 +391,66 @@ mod tests {
         let anchor = axis.anchor.as_ref().unwrap();
         assert_eq!(anchor.source_id, 2);
         assert_eq!(anchor.quad, quads[2]);
+        assert_eq!(axis.evidence, AxisEvidence::AgreedRectangles);
+    }
+
+    /// Ten wide words in a column, and the printed numbers beside them
+    /// detected as one tall box larger than all ten together.
+    fn numbered_column() -> Vec<Quad> {
+        let mut quads: Vec<Quad> = (0..10)
+            .map(|k| quad(100., 50. + 60. * k as f32, 150., 40.))
+            .collect();
+        quads.push(quad(20., 40., 70., 1200.));
+        quads
+    }
+
+    fn turned(quads: &[Quad], degrees: f32) -> Vec<Quad> {
+        quads
+            .iter()
+            .map(|q| {
+                Quad(q.0.map(|(x, y)| {
+                    let (x, y) = turn(x, y, degrees);
+                    (x + 2000., y + 2000.)
+                }))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tall_box_larger_than_every_word_together_does_not_turn_the_page() {
+        let quads = numbered_column();
+        let axis = PageAxis::from_detections(&quads);
+        close(axis.angle_degrees(), 0.);
+        assert_eq!(axis.evidence, AxisEvidence::AgreedRectangles);
+        assert!(axis.anchor.unwrap().source_id < 10);
+    }
+
+    #[test]
+    fn a_page_turned_a_quarter_reads_along_its_words() {
+        let axis = PageAxis::from_detections(&turned(&numbered_column(), 90.));
+        close(axis.angle_degrees().abs(), 90.);
+    }
+
+    #[test]
+    fn an_even_count_goes_to_the_photo_horizontal_not_the_largest_box() {
+        let quads = [
+            quad(0., 0., 150., 40.),
+            quad(0., 60., 150., 40.),
+            quad(0., 120., 150., 40.),
+            quad(300., 0., 40., 150.),
+            quad(400., 0., 40., 150.),
+            quad(500., 0., 400., 4000.),
+        ];
+        let axis = PageAxis::from_detections(&quads);
+        close(axis.angle_degrees(), 0.);
+        assert_eq!(axis.anchor.unwrap().source_id, 0);
+    }
+
+    #[test]
+    fn too_few_boxes_to_agree_keep_the_largest() {
+        let axis = PageAxis::from_detections(&[quad(0., 0., 150., 40.), quad(300., 0., 40., 400.)]);
         assert_eq!(axis.evidence, AxisEvidence::LargestRectangle);
+        assert_eq!(axis.anchor.unwrap().source_id, 1);
     }
 
     #[test]
