@@ -111,7 +111,7 @@ pub struct Anchor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AxisEvidence {
     /// At least [`MIN_SUPPORT`] rectangles agree on the axis; the largest of
-    /// them supplies it.
+    /// them is the anchor.
     AgreedRectangles,
     /// Too few rectangles agree, so the largest valid one supplies its
     /// long-side axis.
@@ -136,6 +136,9 @@ impl AxisEvidence {
 
 /// Rectangles whose long sides lie within this many degrees agree on an axis.
 pub const AGREE_DEGREES: f32 = 15.;
+/// The supporters' median places the axis; the largest supporter within this
+/// many degrees of it measures the angle.
+pub const MEASURE_DEGREES: f32 = 10.;
 /// An axis is taken by agreement only when this many rectangles support it.
 pub const MIN_SUPPORT: usize = 3;
 
@@ -160,7 +163,9 @@ impl PageAxis {
         /// [`AGREE_DEGREES`] wins, ties to more supporters, then to the
         /// photo's own horizontal, then to the lowest detector index. With
         /// fewer than [`MIN_SUPPORT`] supporters the largest rectangle's axis
-        /// stands. The anchor is the largest rectangle on the chosen axis,
+        /// stands. The anchor, whose angle is the axis, is the largest
+        /// supporter within [`MEASURE_DEGREES`] of the supporters'
+        /// capped-weight median,
         /// ties to the lowest index; invalid entries do not renumber sources.
         pub fn from_detections(quads: &[Quad]) -> Self {
             let area = |f: &Frame| f64::from(f.w) * f64::from(f.h);
@@ -190,30 +195,56 @@ impl PageAxis {
                 let d = (a - b).rem_euclid(180.);
                 d.min(180. - d)
             };
+            // Each candidate is a non-square rectangle's own source and angle,
+            // carried through the comparison so no index is looked up again.
             let agreed = valid
                 .iter()
                 .filter(|(_, _, r)| !square(r))
-                .map(|(_, _, r)| {
+                .map(|&(source_id, _, r)| {
                     let supporters: Vec<_> = valid
                         .iter()
                         .filter(|(_, _, s)| !square(s) && apart(s.angle, r.angle) <= AGREE_DEGREES)
                         .collect();
                     let weight: f64 = supporters.iter().map(|(_, _, s)| area(s).min(cap)).sum();
-                    (weight, supporters)
+                    (source_id, r.angle, weight, supporters)
                 })
-                .enumerate()
-                .max_by(|(i, (wa, sa)), (j, (wb, sb))| {
-                    let tilt = |k: usize| apart(valid[k].2.angle, 0.);
+                .max_by(|(ia, aa, wa, sa), (ib, ab, wb, sb)| {
                     wa.total_cmp(wb)
                         .then(sa.len().cmp(&sb.len()))
-                        .then(tilt(*j).total_cmp(&tilt(*i)))
-                        .then(j.cmp(i))
+                        .then(apart(*ab, 0.).total_cmp(&apart(*aa, 0.)))
+                        .then(ib.cmp(ia))
                 })
-                .map(|(_, (_, supporters))| supporters)
-                .filter(|supporters| supporters.len() >= MIN_SUPPORT);
-            let (anchor, agreement) = match agreed {
-                Some(supporters) => (largest(&mut supporters.into_iter()), true),
-                None => (largest(&mut valid.iter()), false),
+                .filter(|(_, _, _, supporters)| supporters.len() >= MIN_SUPPORT);
+            // The vote picks the axis; its capped-weight median places it
+            // robustly, and the largest supporter near that median measures
+            // it, since a large box's angle is the most precise and small
+            // boxes often come back square to the photo.
+            let (anchor, voted) = match agreed {
+                Some((_, angle, _, supporters)) => {
+                    let offset = |s: &Frame| (s.angle - angle + 90.).rem_euclid(180.) - 90.;
+                    let mut offsets: Vec<(f32, f64)> = supporters
+                        .iter()
+                        .map(|(_, _, s)| (offset(s), area(s).min(cap)))
+                        .collect();
+                    offsets.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let half = offsets.iter().map(|o| o.1).sum::<f64>() / 2.;
+                    let mut seen = 0.;
+                    let median = offsets
+                        .iter()
+                        .find(|o| {
+                            seen += o.1;
+                            seen >= half
+                        })
+                        .map_or(0., |o| o.0);
+                    let anchor = largest(
+                        &mut supporters
+                            .into_iter()
+                            .filter(|(_, _, s)| (offset(s) - median).abs() <= MEASURE_DEGREES),
+                    );
+                    let measured = anchor.as_ref().map(|a| a.rectangle.angle);
+                    (anchor, measured)
+                }
+                None => (largest(&mut valid.iter()), None),
             };
             let Some(a) = &anchor else {
                 return Self {
@@ -224,16 +255,18 @@ impl PageAxis {
                 };
             };
             let square = square(&a.rectangle);
-            let angle = if square { 0. } else { a.rectangle.angle };
+            let angle = match voted {
+                Some(angle) => angle,
+                None if square => 0.,
+                None => a.rectangle.angle,
+            };
             let origin = (a.rectangle.cx, a.rectangle.cy);
             Self {
                 anchor,
-                evidence: if square {
-                    AxisEvidence::SquareAnchor
-                } else if agreement {
-                    AxisEvidence::AgreedRectangles
-                } else {
-                    AxisEvidence::LargestRectangle
+                evidence: match voted {
+                    Some(_) => AxisEvidence::AgreedRectangles,
+                    None if square => AxisEvidence::SquareAnchor,
+                    None => AxisEvidence::LargestRectangle,
                 },
                 angle,
                 origin,
@@ -444,6 +477,42 @@ mod tests {
         let axis = PageAxis::from_detections(&quads);
         close(axis.angle_degrees(), 0.);
         assert_eq!(axis.anchor.unwrap().source_id, 0);
+    }
+
+    fn tilted(cx: f32, cy: f32, w: f32, h: f32, degrees: f32) -> Quad {
+        Quad(
+            [
+                (-w / 2., -h / 2.),
+                (w / 2., -h / 2.),
+                (w / 2., h / 2.),
+                (-w / 2., h / 2.),
+            ]
+            .map(|(x, y)| {
+                let (x, y) = turn(x, y, -degrees);
+                (cx + x, cy + y)
+            }),
+        )
+    }
+
+    #[test]
+    fn a_large_supporter_tilted_from_the_rest_neither_sets_nor_anchors_the_axis() {
+        let mut quads: Vec<Quad> = (0..10)
+            .map(|k| quad(100., 50. + 60. * k as f32, 150., 40.))
+            .collect();
+        quads.push(tilted(600., 400., 900., 300., 14.));
+        let axis = PageAxis::from_detections(&quads);
+        close(axis.angle_degrees(), 0.);
+        assert!(axis.anchor.unwrap().source_id < 10);
+    }
+
+    #[test]
+    fn a_square_box_before_the_words_shifts_no_candidate() {
+        let mut quads = vec![quad(0., 0., 50., 50.)];
+        quads.extend((0..3).map(|k| quad(100., 50. + 60. * k as f32, 150., 40.)));
+        quads.extend((0..3).map(|k| tilted(500. + 80. * k as f32, 300., 150., 40., 90.)));
+        let axis = PageAxis::from_detections(&quads);
+        close(axis.angle_degrees(), 0.);
+        assert!((1..4).contains(&axis.anchor.unwrap().source_id));
     }
 
     #[test]
