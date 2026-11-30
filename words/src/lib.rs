@@ -60,6 +60,7 @@ mod hybrid;
 pub mod inference_limit;
 #[cfg(not(feature = "research"))]
 mod inference_limit;
+mod ink_partition;
 #[cfg(feature = "research")]
 pub mod joins;
 #[cfg(not(feature = "research"))]

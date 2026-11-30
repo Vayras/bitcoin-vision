@@ -103,10 +103,25 @@ impl Segmentation {
             quads: &[Quad],
             direction: crate::page_frame::Direction,
         ) -> Self {
-            Self::with_splitter(quads, |q| {
-                crate::split::split_in_direction(photo, q, Split::LOCKED, direction)
-            })
+            Self::with_measured_words(photo, quads, direction, &[])
         }
+    }
+
+    pub(crate) fn with_measured_words(
+        photo: &RgbImage,
+        quads: &[Quad],
+        direction: crate::page_frame::Direction,
+        measured: &[Quad],
+    ) -> Self {
+        Self::with_splitter(quads, |q| {
+            // Numbered pen fields already contain exactly one word. Splitting
+            // their thresholded raster again discards the faint outer strokes.
+            if measured.contains(q) {
+                Ok(vec![*q])
+            } else {
+                crate::split::split_in_direction(photo, q, Split::LOCKED, direction)
+            }
+        })
     }
 
     fn with_splitter(

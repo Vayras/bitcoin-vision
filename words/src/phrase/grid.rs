@@ -28,6 +28,8 @@ mod recovery;
 mod retention;
 mod rows;
 mod ruling;
+#[cfg(feature = "onnx")]
+mod stroke_box;
 
 #[derive(Clone, Copy, Debug)]
 struct Bounds {
@@ -66,6 +68,44 @@ impl Bounds {
     fn overlap(self, b: Self) -> bool {
         self.l < b.r && self.r > b.l && self.t < b.b && self.b > b.t
     }
+}
+
+/// Tighten a measured word only where its current enclosure also takes ink
+/// from a neighbouring word. Input points are original pixel centres in
+/// the writing frame.
+#[cfg(feature = "onnx")]
+pub(crate) fn separate_pen_outline(
+    word: Quad,
+    ink: &[imageproc::point::Point<f32>],
+    neighbours: &[imageproc::point::Point<f32>],
+    pitch: f32,
+) -> Quad {
+    let b = Bounds::of(&word);
+    let nearby: Vec<_> = neighbours
+        .iter()
+        .copied()
+        .filter(|p| {
+            p.x >= b.l - pitch && p.x <= b.r + pitch && p.y >= b.t - pitch && p.y <= b.b + pitch
+        })
+        .collect();
+    if !nearby
+        .iter()
+        .any(|p| crate::split::inside(&word.0, p.x, p.y))
+    {
+        return word;
+    }
+    let context = Bounds {
+        l: b.l - pitch,
+        r: b.r + pitch,
+        t: b.t - pitch,
+        b: b.b + pitch,
+    };
+    let hull = crate::detect::convex_hull(ink);
+    if hull.len() < 3 {
+        return word;
+    }
+    let fit = stroke_box::reduce_intrusion(&hull, &nearby, &word, context, 0, 0).unwrap_or(word);
+    stroke_box::compact_outline(fit, &hull, &nearby, context)
 }
 
 #[derive(Clone, Debug)]

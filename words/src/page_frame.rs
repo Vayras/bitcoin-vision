@@ -159,7 +159,10 @@ impl PageAxis {
         /// Each valid rectangle votes for its long-side axis with its area,
         /// capped at the median area so that no single box — a column of
         /// printed numbers detected as one, or two words merged — outweighs a
-        /// typical word. The axis with the most capped weight within
+        /// typical word. A nearly square detection supplies little directional
+        /// evidence. Scale its capped vote by the long-side excess measured
+        /// in short sides, reaching full weight at a 2:1 aspect ratio.
+        /// The axis with the most resulting weight within
         /// [`AGREE_DEGREES`] wins, ties to more supporters, then to the
         /// photo's own horizontal, then to the lowest detector index. With
         /// fewer than [`MIN_SUPPORT`] supporters the largest rectangle's axis
@@ -191,6 +194,10 @@ impl PageAxis {
             let mut areas: Vec<f64> = valid.iter().map(|(_, _, r)| area(r)).collect();
             areas.sort_by(f64::total_cmp);
             let cap = areas.get(areas.len() / 2).copied().unwrap_or(0.);
+            let axis_weight = |r: &Frame| {
+                let elongation = (f64::from(r.w) - f64::from(r.h)) / f64::from(r.h);
+                area(r).min(cap) * elongation.clamp(0., 1.)
+            };
             let apart = |a: f32, b: f32| {
                 let d = (a - b).rem_euclid(180.);
                 d.min(180. - d)
@@ -205,7 +212,7 @@ impl PageAxis {
                         .iter()
                         .filter(|(_, _, s)| !square(s) && apart(s.angle, r.angle) <= AGREE_DEGREES)
                         .collect();
-                    let weight: f64 = supporters.iter().map(|(_, _, s)| area(s).min(cap)).sum();
+                    let weight: f64 = supporters.iter().map(|(_, _, s)| axis_weight(s)).sum();
                     (source_id, r.angle, weight, supporters)
                 })
                 .max_by(|(ia, aa, wa, sa), (ib, ab, wb, sb)| {
@@ -224,7 +231,7 @@ impl PageAxis {
                     let offset = |s: &Frame| (s.angle - angle + 90.).rem_euclid(180.) - 90.;
                     let mut offsets: Vec<(f32, f64)> = supporters
                         .iter()
-                        .map(|(_, _, s)| (offset(s), area(s).min(cap)))
+                        .map(|(_, _, s)| (offset(s), axis_weight(s)))
                         .collect();
                     offsets.sort_by(|a, b| a.0.total_cmp(&b.0));
                     let half = offsets.iter().map(|o| o.1).sum::<f64>() / 2.;
@@ -300,6 +307,12 @@ impl Direction {
     /// Signed photo-frame angle; leveling applies its negative. May include 180°.
     pub fn angle_degrees(self) -> f32 {
         self.angle
+    }
+
+    /// Align the writing axes to the nearest image axes for measurements that
+    /// depend on the connectivity of individual original pixels.
+    pub(crate) fn pixel_aligned(self) -> Self {
+        Self { origin: (0., 0.), angle: (self.angle / 90.).round() * 90. }
     }
 
     /// Canonical-photo point to computational page point (x along writing).
@@ -462,6 +475,22 @@ mod tests {
     fn a_page_turned_a_quarter_reads_along_its_words() {
         let axis = PageAxis::from_detections(&turned(&numbered_column(), 90.));
         close(axis.angle_degrees().abs(), 90.);
+    }
+
+    #[test]
+    fn compact_number_labels_do_not_turn_a_column_of_words() {
+        let mut quads = Vec::new();
+        for row in 0..12 {
+            let y = 70. * row as f32;
+            quads.push(quad(80., y, 165., 49.));
+            quads.push(quad(10., y, 42., 53.));
+            quads.push(quad(380., y, 47., 51.));
+        }
+        for angle in [0., 90.] {
+            let axis = PageAxis::from_detections(&turned(&quads, angle));
+            close(axis.angle_degrees().abs(), angle);
+            assert_eq!(axis.evidence, AxisEvidence::AgreedRectangles);
+        }
     }
 
     #[test]

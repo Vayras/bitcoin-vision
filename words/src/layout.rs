@@ -186,7 +186,7 @@ impl PageLayout {
     }
 }
 
-fn bounds(q: &Quad) -> [f32; 4] {
+pub(crate) fn bounds(q: &Quad) -> [f32; 4] {
     let xs = q.0.iter().map(|p| p.0);
     let ys = q.0.iter().map(|p| p.1);
     [

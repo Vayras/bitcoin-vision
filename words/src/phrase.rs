@@ -30,6 +30,8 @@ mod decisions;
 mod direction_tests;
 mod evidence;
 mod grid;
+#[cfg(feature = "onnx")]
+pub(crate) use grid::separate_pen_outline;
 mod heading;
 #[doc(hidden)]
 pub mod history;
@@ -591,6 +593,9 @@ pub fn trim_decision(raw: &str, raw2: Option<&str>) -> Trim {
 #[derive(Clone)]
 pub struct Reader {
     model: WordModel,
+    pub(crate) measured_words: Vec<Quad>,
+    /// Interior row proposals use the orientation established by their neighbours.
+    pub(crate) page_axis: Option<PageAxis>,
     calibration: Calibration,
     decision_trace: bool,
     photo_up: PhotoUp,
@@ -613,6 +618,8 @@ impl Reader {
         }
         Ok(Reader {
             model: WordModel::from_bytes(model)?,
+            measured_words: Vec::new(),
+            page_axis: None,
             calibration,
             decision_trace: false,
             photo_up: PhotoUp::Unknown,
@@ -1452,13 +1459,17 @@ fn read_words_inner(
 ) -> Result<(PageScan, Vec<FinalRegion>), String> {
     require_box_only(margin)?;
     let _words = crate::timing::span("phrase.total");
-    let page_direction = PageAxis::from_detections(quads).resolve(
-        photo,
-        reader.photo_up,
-        recogniser,
-        margin,
-        reader.decision_trace,
-    )?;
+    let page_direction = reader
+        .page_axis
+        .clone()
+        .unwrap_or_else(|| PageAxis::from_detections(quads))
+        .resolve(
+            photo,
+            reader.photo_up,
+            recogniser,
+            margin,
+            reader.decision_trace,
+        )?;
     let direction = page_direction.direction();
     let scoped_reader = Reader {
         writing: WritingFrame::Page(direction),
@@ -1470,7 +1481,7 @@ fn read_words_inner(
     let Segmentation {
         words: split_words,
         mut sources,
-    } = Segmentation::in_direction(photo, quads, direction);
+    } = Segmentation::with_measured_words(photo, quads, direction, &reader.measured_words);
     let mut input = crate::repair::Input::with_writing(&mut sources, margin, reader.writing);
     drop(split_words);
     // everything from here is in column order: prepared[k] is the box

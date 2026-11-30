@@ -409,7 +409,7 @@ fn recentred_pixel(x: u32, y: u32, dx: f32, dy: f32, w: u32, h: u32) -> Option<(
 }
 
 /// Point-in-polygon by the even-odd rule.
-fn inside(poly: &[(f32, f32)], x: f32, y: f32) -> bool {
+pub(crate) fn inside(poly: &[(f32, f32)], x: f32, y: f32) -> bool {
     let mut hit = false;
     let n = poly.len();
     for i in 0..n {
