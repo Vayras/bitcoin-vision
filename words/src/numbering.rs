@@ -238,10 +238,10 @@ stage! {
         if numbers.iter().flatten().count() < MIN_RUN {
             return Numbering::None;
         }
-        let order: Vec<usize> = if inversions(&numbers, rows) < inversions(&numbers, columns) {
-            rows.to_vec()
+        let order = if rows != columns && inversions(&numbers, rows) < inversions(&numbers, columns) {
+            rows
         } else {
-            columns.to_vec()
+            columns
         };
 
         // the exact numbers in reading order; a number that breaks the

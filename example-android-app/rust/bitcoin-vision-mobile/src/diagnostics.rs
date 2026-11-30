@@ -103,6 +103,7 @@ mod tests {
         excluded.row_rank = 1;
         PageScan {
             page_direction: None,
+            grid_traversal: None,
             width: 100,
             height: 100,
             words: vec![word, excluded],

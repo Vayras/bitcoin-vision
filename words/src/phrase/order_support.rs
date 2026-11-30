@@ -1,13 +1,14 @@
 //! Choose a geometric traversal from observed item numbers and layout dimensions.
 use super::*;
 
-/// Counts of retained geometric groups in the shared writing frame.
+/// Counts of physical columns and rows supplying the reading-order decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderSupport {
-    /// Number of native column groups among retained word observations.
+    /// Number of columns in the measured layout.
     pub columns: usize,
-    /// Number of native row groups among retained word observations.
+    /// Number of rows in the measured layout.
     pub rows: usize,
+    source: &'static str,
 }
 
 impl OrderSupport {
@@ -26,7 +27,7 @@ impl OrderSupport {
         serde_json::json!({"preferred":self.preferred().map(InitialOrder::as_str),
             "columns":self.columns,"rows":self.rows,
             "one_group_sensitive":self.columns.abs_diff(self.rows) <= 1,
-            "source":"retained_box_groups","policy":"longest_dimension_first"})
+            "source":self.source,"policy":"longest_dimension_first"})
     }
 
     pub(super) fn measure(quads: &[Quad], writing: WritingFrame) -> Self {
@@ -39,7 +40,63 @@ impl OrderSupport {
         Self {
             columns: layout.columns.len(),
             rows: layout.rows.len(),
+            source: "retained_box_groups",
         }
+    }
+}
+
+/// The walk used to number the cells of a complete, measured word grid.
+#[derive(Clone, Debug)]
+pub struct GridTraversal {
+    pub(super) order: InitialOrder,
+    pub(super) requires_review: bool,
+    pub(super) basis: &'static str,
+    pub(super) support: OrderSupport,
+    /// Independent gutter readings, indexed down each column.
+    observed: Vec<Option<u32>>,
+}
+
+impl GridTraversal {
+    pub(super) fn from_gutters(columns: usize, rows: usize, observed: Vec<Option<u32>>) -> Self {
+        debug_assert_eq!(observed.len(), columns * rows);
+        let down: Vec<_> = (0..observed.len()).collect();
+        let across: Vec<_> = (0..rows)
+            .flat_map(|r| (0..columns).map(move |c| c * rows + r))
+            .collect();
+        let support = OrderSupport {
+            columns,
+            rows,
+            source: "measured_grid_cells",
+        };
+        let (order, requires_review, basis) = decide(&down, &across, Some(&observed), &support);
+        Self { order, requires_review, basis, support, observed }
+    }
+
+    pub(super) fn gutter_numbers(&self, column: usize) -> &[Option<u32>] {
+        let rows = self.support.rows;
+        &self.observed[column * rows..(column + 1) * rows]
+    }
+
+    pub(super) fn ordinal(&self, column: usize, row: usize) -> usize {
+        let slot = match self.order {
+            InitialOrder::Rows => row * self.support.columns + column,
+            InitialOrder::Columns => column * self.support.rows + row,
+        };
+        slot + 1
+    }
+}
+
+/// A measured grid has already selected its walk. Elsewhere the label fitter
+/// can still compare both physical orders.
+pub(super) fn candidate_orders<'a>(
+    grid: Option<&GridTraversal>,
+    columns: &'a [usize],
+    rows: &'a [usize],
+) -> [&'a [usize]; 2] {
+    match grid.map(|g| g.order) {
+        Some(InitialOrder::Rows) => [rows, rows],
+        Some(InitialOrder::Columns) => [columns, columns],
+        None => [columns, rows],
     }
 }
 
@@ -74,7 +131,7 @@ impl PageScan {
 
 /// Compare the two physical walks against absolute labels on a complete array.
 /// Two distinguishing matches are needed so one misread cannot choose the walk.
-pub(super) fn order_from_slots(
+fn order_from_slots(
     columns: &[usize],
     rows: &[usize],
     numbers: &[Option<u32>],
@@ -177,7 +234,7 @@ mod tests {
                         })
                         .collect();
                     let support = OrderSupport::measure(&quads, writing);
-                    assert_eq!(support, OrderSupport { columns, rows });
+                    assert_eq!((support.columns, support.rows), (columns, rows));
                     assert_eq!(support.preferred(), expected);
                 }
             }
@@ -202,7 +259,7 @@ mod tests {
             (2, 4),
             (4, 2),
         ] {
-            let support = OrderSupport { columns, rows };
+            let support = OrderSupport { columns, rows, source: "retained_box_groups" };
             let ascending = [None, Some(2), Some(3), None];
             let swapped = [None, Some(3), Some(2), None];
             assert_eq!(decide(&down, &across, Some(&ascending), &support),
@@ -224,7 +281,7 @@ mod tests {
     fn two_numbered_slots_on_one_margin_distinguish_a_complete_grid() {
         let columns: Vec<_> = (0..12).collect();
         let rows = [0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11];
-        let support = OrderSupport { columns: 3, rows: 4 };
+        let support = OrderSupport { columns: 3, rows: 4, source: "retained_box_groups" };
         let mut labels = [None; 12];
         labels[1] = Some(4);
         assert_eq!(decide(&columns, &rows, Some(&labels), &support).0, InitialOrder::Columns);

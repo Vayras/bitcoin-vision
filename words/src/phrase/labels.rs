@@ -21,9 +21,10 @@ pub(super) fn settled_number_track(
         if n as usize > members.len() || !layout.complete_word_array() { continue; }
         let bounds = crate::layout::bounds(&writing.project(&word.quad));
         let center_y = (bounds[1] + bounds[3]) * 0.5;
-        let mut orders = vec![layout.column_order(), layout.row_order()];
-        orders.dedup();
-        for order in orders {
+        let columns = layout.column_order();
+        let rows = layout.row_order();
+        let [first, second] = order_support::candidate_orders(scan.grid_traversal.as_ref(), &columns, &rows);
+        for order in std::iter::once(first).chain((first != second).then_some(second)) {
             let owner = order[n as usize - 1];
             let body = layout.observation_bounds(owner);
             if bounds[2] >= body[0] || !(body[1]..=body[3]).contains(&center_y)

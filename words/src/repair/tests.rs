@@ -165,6 +165,7 @@ fn selected_disagreement_and_agreement_drive_union_identity_protection() {
 fn scan(input: &Input, sources: Vec<RawSource>) -> PageScan {
     PageScan {
         page_direction: None,
+        grid_traversal: None,
         width: 1000,
         height: 2000,
         sources,

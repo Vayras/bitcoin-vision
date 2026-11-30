@@ -1467,6 +1467,7 @@ mod phrase_tests {
             found: bitcoin_vision_words::Found::Page,
             page: bitcoin_vision_words::PageScan {
                 page_direction: None,
+                grid_traversal: None,
                 width: 100,
                 height: 100,
                 words: vec![word.clone()],

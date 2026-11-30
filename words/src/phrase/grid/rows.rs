@@ -1,7 +1,7 @@
 //! Reconcile sparse numbered-label rows with the observed word/dot rows.
 //! A terminal pair's local pitch must not override distinct rows farther away.
 use super::*;
-use crate::phrase::{InitialOrder, order_support};
+use crate::phrase::{GridTraversal, InitialOrder};
 
 /// Where a guide's own numbered rows put its list, with half a row's pitch
 /// of tolerance at each end. None when the guide carries no such rows.
@@ -335,9 +335,9 @@ pub(super) fn reconcile(
     anchors: &[Anchor],
     writing: WritingFrame,
     trace: &mut Option<DecisionTrace>,
-) -> usize {
+) -> (usize, Option<GridTraversal>) {
     if guides.is_empty() {
-        return 0;
+        return (0, None);
     }
     let boxes: Vec<_> = all
         .iter()
@@ -566,40 +566,36 @@ pub(super) fn reconcile(
     let counts: Vec<_> = observed.iter().map(Vec::len).collect();
     let total: usize = counts.iter().sum();
     let accepted = selected.is_some();
-    let across = accepted && numbered_across(guides, &observed, anchors);
-    let column_count = guides.len();
+    let traversal = accepted.then(|| grid_traversal(guides, &observed, anchors));
     for (column, ((bounds, view), rows)) in guides.iter_mut().zip(observed).enumerate() {
         let previous = view["rows"].clone();
         let diagnostic = json!({"rule":"grid_row_reconciliation","status":"evaluated",
             "accepted":accepted,"column":column,"observed_rows":rows,
             "column_counts":counts,"total_cells":total,"allowed_totals":[12,24],
-            "numbered_across":across,
+            "numbered_across":traversal.as_ref().is_some_and(|g| g.order == InitialOrder::Rows),
+            "observed_gutter_numbers":traversal.as_ref().map(|g| g.gutter_numbers(column)),
+            "traversal_basis":traversal.as_ref().map(|g| g.basis),
             "previous_rows":previous,"all_observed_rows":original[column],"extra_ocr_calls":0,
             "reason":if numbering_restored {"complete_numbered_rows_with_word_ink"} else if accepted {"observed_word_and_dot_rows"} else {"layout_count_unresolved"}});
         DecisionTrace::push(trace, || diagnostic.clone());
         view["row_fit"] = diagnostic;
-        if !accepted {
+        let Some(grid) = &traversal else {
             // The caller must disable global enforcement for this unresolved
             // layout. The old rows remain diagnostic, never fallback cells.
             view["rows"] = json!([]);
             continue;
-        }
+        };
         view["rows"] = json!(rows.iter().enumerate().map(|(row, observation)| {
             let y = observation["y"].as_f64().unwrap() as f32;
             let q = writing.unproject(&Quad([(bounds.left(y),y),(bounds.right,y),
                                              (bounds.right,y),(bounds.left(y),y)]));
-            let ordinal = if across {
-                row * column_count + column + 1
-            } else {
-                column * counts[column] + row + 1
-            };
-            json!({"line":[q.0[0],q.0[1]],"ordinal":ordinal,
+            json!({"line":[q.0[0],q.0[1]],"ordinal":grid.ordinal(column, row),
                 "ordinal_inferred":true,"observed_label":false,
                 "method":"observed_word_and_dot_rows",
                 "source_observations":observation["source_observations"],"dots":observation["dots"]})
         }).collect::<Vec<_>>());
     }
-    active_count
+    (active_count, traversal)
 }
 
 fn y(row: &serde_json::Value) -> f32 {
@@ -608,15 +604,12 @@ fn y(row: &serde_json::Value) -> f32 {
 
 /// On a complete rectangular grid the same fields admit two numbering schemes.
 /// Locate the actual numerals before assigning an ordinal to any unlabeled field.
-fn numbered_across(
+fn grid_traversal(
     guides: &[(ColumnBounds, serde_json::Value)],
     observed: &[Vec<serde_json::Value>],
     anchors: &[Anchor],
-) -> bool {
+) -> GridTraversal {
     let columns = guides.len();
-    if columns <= 1 {
-        return false;
-    }
     let rows = observed[0].len();
     let fields: Vec<_> = guides.iter().zip(observed)
         .map(|((guide, view), cells)| {
@@ -641,9 +634,7 @@ fn numbered_across(
     let numbers: Vec<_> = digits.iter()
         .map(|found| found.first().copied().filter(|_| found.len() == 1))
         .collect();
-    let down: Vec<_> = (0..numbers.len()).collect();
-    let across: Vec<_> = (0..rows).flat_map(|r| (0..columns).map(move |c| c * rows + r)).collect();
-    order_support::order_from_slots(&down, &across, &numbers) == Some(InitialOrder::Rows)
+    GridTraversal::from_gutters(columns, rows, numbers)
 }
 
 /// Fit complete rectangular layouts, preserving every dot-supported row.
@@ -706,23 +697,58 @@ mod tests {
     }
 
     #[test]
-    fn measured_gutter_digits_choose_the_grid_numbering() {
-        let guides: Vec<_> = [20., 120., 220.].into_iter().map(|left| {
-            (ColumnBounds {
-                intercept: left, slope: 0., right: left + 85., right_slope: 0.,
-                top: 0., bottom: 80.,
-            }, json!({"label_gutter_width": 15.}))
-        }).collect();
-        let observed = vec![[10., 30., 50., 70.].map(|y| json!({"y":y})).to_vec(); 3];
+    fn gutter_readings_choose_both_cell_ordinals_and_the_emitted_walk() {
+        use crate::numbering::Numbering;
+        use crate::phrase::{PageScan, WordBox};
+
+        let mut guides = Vec::new();
+        let mut quads = Vec::new();
+        for left in [20., 120., 220.] {
+            let first = quads.len();
+            for y in [10., 30., 50., 70.] {
+                quads.push(Bounds { l: left + 3., r: left + 60., t: y - 5., b: y + 5. }.quad());
+            }
+            let bounds = ColumnBounds {
+                intercept: left, slope: 0., right: left + 85., right_slope: 0., top: 0., bottom: 80.,
+            };
+            guides.push((bounds, json!({"word_layout_members":(first..quads.len()).collect::<Vec<_>>(),
+                "label_gutter_width":15., "rows":[]})));
+        }
         let mark = |x: f32, y: f32, n| Anchor {
             source: 0, bounds: Bounds { l:x-2., r:x+2., t:y-3., b:y+3. },
             ordinal: Some(n), literal: n.to_string(), confidence: 1., split: None,
         };
-        assert!(numbered_across(&guides, &observed, &[mark(12., 30., 4), mark(12., 50., 7)]));
-        // A second read of the same mark, or a numeral in the writing area,
-        // cannot substitute for a second independently labelled cell.
-        assert!(!numbered_across(&guides, &observed,
-            &[mark(12., 30., 4), mark(12., 30., 4), mark(35., 50., 7)]));
+        for (marks, expected) in [
+            (vec![mark(12., 30., 4), mark(12., 50., 7)], InitialOrder::Rows),
+            // A duplicate read and a digit inside a word leave the geometric default.
+            (vec![mark(12., 30., 4), mark(12., 30., 4), mark(35., 50., 7)], InitialOrder::Columns),
+        ] {
+            let mut guides = guides.clone();
+            let (_, grid_traversal) = reconcile(&mut guides, &quads, &marks, WritingFrame::Local, &mut None);
+            assert_eq!(grid_traversal.as_ref().unwrap().order, expected);
+            let words: Vec<_> = quads.iter().enumerate().map(|(i, &q)| {
+                let mut word = WordBox::read_at(q);
+                word.column_rank = i;
+                word.number = guides[i / 4].1["rows"][i % 4]["ordinal"].as_u64().map(|n| n as u32);
+                assert_eq!(word.evidence.observed_number(), None);
+                word
+            }).collect();
+            let mut page = PageScan {
+                page_direction: None, grid_traversal: None, width: 320, height: 80,
+                numbering: Numbering::Held {
+                    numbers: words.iter().map(|w| w.number).collect(), count: 12,
+                    missing: vec![], out_of_place: vec![], unresolved: vec![],
+                },
+                words, sources: vec![], join_trials: vec![],
+            };
+            page.settle_reading_order(WritingFrame::Local, &mut Stage::new(None, quads.len()));
+            assert_eq!(page.initial_traversal().order, InitialOrder::Columns);
+            page.grid_traversal = grid_traversal;
+            assert_eq!(page.initial_traversal().order, expected);
+            for (slot, i) in page.by_numbers().into_iter().enumerate() {
+                assert_eq!(page.words[i].number, Some(slot as u32 + 1));
+            }
+        }
     }
 
     #[test]

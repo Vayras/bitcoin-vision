@@ -391,6 +391,7 @@ fn read_fields(
     progress.checking();
     let mut scan = PageScan {
         page_direction: None,
+        grid_traversal: None,
         width: photo.width(),
         height: photo.height(),
         words,

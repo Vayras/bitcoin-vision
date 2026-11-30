@@ -38,7 +38,7 @@ pub mod history;
 mod labels;
 mod letter_loops;
 mod order_support;
-pub use order_support::OrderSupport;
+pub use order_support::{GridTraversal, OrderSupport};
 
 pub use decisions::DecisionTrace;
 pub use evidence::{CellSupport, LabelRead, MatchingRead, OriginalRead, WordEvidence};
@@ -291,6 +291,8 @@ pub struct PageScan {
     /// One generic-page writing decision, including empty-page fallbacks.
     /// None for registered sheets and historical/unrecorded stage constructors.
     pub page_direction: Option<crate::page_frame::PageDirection>,
+    /// The reading order used to assign cell ordinals on an enforced complete grid.
+    pub grid_traversal: Option<GridTraversal>,
     /// The photo's width.
     pub width: u32,
     /// The photo's height.
@@ -434,29 +436,20 @@ impl PageScan {
                 .filter(|&i| !self.words[i].stray)
                 .collect::<Vec<_>>()
         };
-        let quads: Vec<_> = self
-            .words
-            .iter()
-            .filter(|w| !w.stray)
-            .map(|w| w.quad.clone())
-            .collect();
-        let writing = self
-            .page_direction
-            .as_ref()
-            .map_or(WritingFrame::Local, |d| WritingFrame::Page(d.direction()));
-        let layout_support = OrderSupport::measure(&quads, writing);
-        let observed = self.numbered().then(|| {
-            self.words
-                .iter()
-                .map(|w| w.evidence.observed_number())
-                .collect::<Vec<_>>()
-        });
-        let (order, requires_review, basis) = order_support::decide(
-            &kept(&columns),
-            &kept(&rows),
-            observed.as_deref(),
-            &layout_support,
-        );
+        let (layout_support, order, requires_review, basis) = if let Some(grid) = &self.grid_traversal {
+            (grid.support.clone(), grid.order, grid.requires_review, grid.basis)
+        } else {
+            let quads: Vec<_> = self.words.iter().filter(|w| !w.stray).map(|w| w.quad).collect();
+            let writing = self.page_direction.as_ref()
+                .map_or(WritingFrame::Local, |d| WritingFrame::Page(d.direction()));
+            let support = OrderSupport::measure(&quads, writing);
+            let observed = self.numbered().then(|| {
+                self.words.iter().map(|w| w.evidence.observed_number()).collect::<Vec<_>>()
+            });
+            let (order, review, basis) =
+                order_support::decide(&kept(&columns), &kept(&rows), observed.as_deref(), &support);
+            (support, order, review, basis)
+        };
         let numbered_pass = if self.numbered() && order == InitialOrder::Rows {
             rows_pass
         } else {
@@ -1727,11 +1720,12 @@ fn read_words_inner(
     let mut far = crate::region::apart_in_observed(&layout, &region_words, &sure, |k, event| {
         DecisionTrace::push(&mut prepared[k].decisions, event);
     });
+    let grid_traversal = reader.grid.as_ref().and_then(|g| g.traversal.as_ref());
     if far.iter().any(|&apart| apart) || word_like.contains(&false) {
         let candidate = |i: &usize| !labelled.label_box[*i] && grid_excluded[*i].is_none();
         let by_column: Vec<_> = (0..n).filter(candidate).collect();
         let by_row: Vec<_> = layout.row_order().into_iter().filter(candidate).collect();
-        if let Some(order) = [&by_column, &by_row].into_iter()
+        if let Some(order) = order_support::candidate_orders(grid_traversal, &by_column, &by_row).into_iter()
             .find(|order| labelled.observed_complete_sequence(order))
         {
             for &i in order.iter() {
@@ -1837,7 +1831,11 @@ fn read_words_inner(
         }
         eprintln!("trace columns={column_order:?} rows={row_order:?}");
     }
-    let mut numbering = labelled.numbering(&column_order, &row_order);
+    let fit_labels = |columns: &[usize], rows: &[usize]| {
+        let [first, second] = order_support::candidate_orders(grid_traversal, columns, rows);
+        labelled.numbering(first, second)
+    };
+    let mut numbering = fit_labels(&column_order, &row_order);
     let mut above_list = heading::above_numbered_list(
         &prepared.iter().map(|p| &p.quad).collect::<Vec<_>>(),
         &prepared
@@ -1897,7 +1895,7 @@ fn read_words_inner(
             })
         });
         let keep = |k: &usize| *k != i && !above_list[*k];
-        numbering = labelled.numbering(
+        numbering = fit_labels(
             &remaining.into_iter().filter(keep).collect::<Vec<_>>(),
             &row_order.iter().copied().filter(keep).collect::<Vec<_>>(),
         );
@@ -1982,6 +1980,7 @@ fn read_words_inner(
     debug_assert_eq!(out.len(), words.len());
     let mut scan = PageScan {
         page_direction: Some(page_direction),
+        grid_traversal: grid_traversal.cloned(),
         width: photo.width(),
         height: photo.height(),
         words: out,
@@ -2425,6 +2424,7 @@ mod tests {
         words.push(stray);
         let mut scan = PageScan {
             page_direction: None,
+            grid_traversal: None,
             width: 100,
             height: 240,
             sources: Vec::new(),
@@ -2497,6 +2497,7 @@ mod tests {
         words.push(stray);
         let mut scan = PageScan {
             page_direction: None,
+            grid_traversal: None,
             width: 1,
             height: 1,
             sources: Vec::new(),

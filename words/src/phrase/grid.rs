@@ -445,6 +445,7 @@ impl ColumnBounds {
 
 #[derive(Default)]
 pub(super) struct Grid {
+    pub(super) traversal: Option<super::GridTraversal>,
     photo_size: Option<(u32, u32)>,
     cache: Mutex<HashMap<(u32, u32, [u8; 32]), LineRead>>,
     limits: Vec<Limit>,
@@ -1833,7 +1834,7 @@ pub(super) fn build(
         &letter_prefixes,
         &spaced_prefixes,
     );
-    let occupied_columns = rows::reconcile(
+    let (occupied_columns, traversal) = rows::reconcile(
         &mut guides,
         all,
         &display_anchors,
@@ -1932,6 +1933,8 @@ pub(super) fn build(
         // A local numeric prefix and its actual source gap remain valid.
         // An unresolved global model cannot supply inferred cuts/envelopes.
         columns.clear();
+    } else {
+        grid.traversal = traversal;
     }
     grid.columns = guides.iter().map(|(b, _)| *b).collect();
     grid.row_centres = guides

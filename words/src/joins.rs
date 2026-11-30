@@ -486,6 +486,7 @@ mod tests {
             ];
             let mut scan = PageScan {
                 page_direction: None,
+                grid_traversal: None,
                 width: 120,
                 height: 100,
                 sources: quads
@@ -672,6 +673,7 @@ mod tests {
         ];
         let mut scan = PageScan {
             page_direction: None,
+            grid_traversal: None,
             width: 120,
             height: 100,
             sources: vec![],
