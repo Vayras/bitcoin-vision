@@ -171,6 +171,8 @@ pub(crate) struct RowJoin {
     pub owner: usize,
     pub fragment: usize,
     pub quad: Quad,
+    /// Whether the quad already encloses the pen measured in the photo.
+    pub measured: bool,
 }
 
 /// Find one disjoint pair in a physical row after overlap repair.
@@ -210,7 +212,7 @@ pub(crate) fn split_row_word(
                     .map(|l| crate::layout::bounds(&writing.project(&Quad(l.corners)))).collect();
                 if let Some(q) = crate::detect::fragmented_pen_word(photo, dir,
                     layout.observation_bounds(left), layout.observation_bounds(right), &single, &labels) {
-                    return Some(RowJoin { owner: left, fragment: right, quad: q });
+                    return Some(RowJoin { owner: left, fragment: right, quad: q, measured: true });
                 }
             }
         }
@@ -241,14 +243,14 @@ pub(crate) fn split_row_word(
                 if !prefix.is_empty() && !suffix.is_empty()
                     && prefix.bytes().chain(suffix.bytes()).all(|c| c.is_ascii_alphabetic())
                     && crate::vocabulary::Word::from_bip39(&format!("{prefix}{suffix}")).is_some() {
-                    return Some(RowJoin { owner: left, fragment: right, quad: combined });
+                    return Some(RowJoin { owner: left, fragment: right, quad: combined, measured: false });
                 }
             }
         }
         if single.len() * 2 > layout.rows.len() && al >= left_edge - shorter / 2.
             && br <= right_edge + shorter / 2.
             && spaced_letters(photo, combined, writing, missing_interval) {
-            return Some(RowJoin { owner: left, fragment: right, quad: combined });
+            return Some(RowJoin { owner: left, fragment: right, quad: combined, measured: false });
         }
     }
     None

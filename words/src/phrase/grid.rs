@@ -16,20 +16,34 @@ use std::sync::Mutex;
 
 mod cells;
 mod compact;
+pub(super) mod colour_edge;
 mod dots;
 pub(super) mod ink_width;
 mod layout;
 mod numbered_ink;
+mod numbered_strokes;
+pub(super) mod spaced_letters;
 
 mod overlap_ink;
 mod partition;
+pub(super) mod paper_margin;
+mod paper_surface;
+pub(super) mod ruled_paper;
+pub(super) mod form_ends;
+pub(super) mod neutral_neighbor;
+pub(super) mod cursive_colour;
+mod cursive_paths;
+pub(super) mod letter_dots;
 mod recovery;
 mod retention;
 pub(super) use retention::paper_companions;
 mod rows;
-mod ruling;
-#[cfg(feature = "onnx")]
+pub(super) mod ruling;
 mod stroke_box;
+pub(super) mod terminal_stroke;
+mod terminal_stroke_ruling;
+mod touching_letters;
+mod loop_attachment;
 
 #[derive(Clone, Copy, Debug)]
 struct Bounds {
@@ -156,6 +170,71 @@ fn clip_to_strip(q: &Quad, left: f32, right: f32) -> Quad {
         }
     }
     best.unwrap_or(*q)
+}
+
+/// Recover legal word pixels that a four-corner approximation of the clipped
+/// polygon omitted. A replacement must enclose those pixels and keep the
+/// neighbouring ink outside. All measurements use the page writing frame.
+fn fit_clipped_ink(
+    photo: &RgbImage,
+    writing: WritingFrame,
+    original: &Quad,
+    clipped: &Quad,
+    bounds: Bounds,
+) -> Option<Quad> {
+    use imageproc::point::Point;
+    if !writing.shared() {
+        return None;
+    }
+    let region = writing.unproject(&bounds.quad());
+    let frame = writing.frame_of(&region);
+    if !matches!(
+        crate::read_budget::pixels_ceil(frame),
+        Ok(1..=crate::read_budget::MAX_READ_PIXELS)
+    ) {
+        return None;
+    }
+    let crop = level_crop_in(photo, frame);
+    let mut ink = source_ink(photo, &region, frame, &crop);
+    let (cx, cy) = ((bounds.l + bounds.r) / 2., bounds.y());
+    let local = Bounds {
+        l: bounds.l - cx,
+        r: bounds.r - cx,
+        t: bounds.t - cy,
+        b: bounds.b - cy,
+    };
+    ruling::strip_different_ink(photo, frame, local, &mut ink);
+    strip_rules(&mut ink);
+    ruling::strip_context_rules(photo, frame, &mut ink);
+    let ox = crop.width() as f32 / 2.;
+    let oy = crop.height() as f32 / 2.;
+    let mut outline = Vec::new();
+    let mut foreign = Vec::new();
+    let mut missing = false;
+    for (row, pixels) in ink.iter().enumerate() {
+        let y = row as f32 + 0.5 - oy;
+        let mut ends: Option<(f32, f32)> = None;
+        for (col, dark) in pixels.iter().enumerate() {
+            if !dark {
+                continue;
+            }
+            let x = col as f32 + 0.5 - ox;
+            if crate::split::inside(&original.0, cx + x, cy + y) {
+                missing |= !crate::split::inside(&clipped.0, cx + x, cy + y);
+                ends = Some((ends.map_or(x, |p| p.0), x));
+            } else {
+                foreign.push(Point::new(x, y));
+            }
+        }
+        if let Some((first, last)) = ends {
+            outline.extend([Point::new(first, y), Point::new(last, y)]);
+        }
+    }
+    if !missing {
+        return None;
+    }
+    let fit = stroke_box::enclosing(&outline, &foreign, local)?;
+    Some(Quad(fit.0.map(|(x, y)| (cx + x, cy + y))))
 }
 
 #[derive(Clone, Debug)]
@@ -523,6 +602,27 @@ impl Grid {
         writing: WritingFrame,
         margin: f32,
     ) -> (Quad, Frame, bool) {
+        self.constrain_in(q, writing, margin, None, None)
+    }
+
+    pub(super) fn constrain_recovered(
+        &self,
+        photo: &RgbImage,
+        q: &Quad,
+        writing: WritingFrame,
+        verified_prefix: Option<(u32, Quad)>,
+    ) -> Quad {
+        self.constrain_in(q, writing, 0., Some(photo), verified_prefix).0
+    }
+
+    fn constrain_in(
+        &self,
+        q: &Quad,
+        writing: WritingFrame,
+        margin: f32,
+        photo: Option<&RgbImage>,
+        verified_prefix: Option<(u32, Quad)>,
+    ) -> (Quad, Frame, bool) {
         let projected = writing.project(q);
         let mut b = Bounds::of(&projected);
         let original = b;
@@ -533,12 +633,29 @@ impl Grid {
             .max_by(|a, b| a.left(original.y()).total_cmp(&b.left(original.y())))
             .copied();
         let photo_limits = self.photo_limits(b, writing);
+        let accepted = verified_prefix.map(|(ordinal, q)| (ordinal, Bounds::of(&writing.project(&q)).l));
         let left = self
             .limits
             .iter()
             .filter(|limit| limit.applies(b))
-            .map(|limit| limit.left)
-            .chain(owner.map(|c| c.left_limit(b)))
+            .map(|limit| {
+                // The whole line and the suffix crop independently read the same word.
+                // A second estimate for this very numeral cannot discard its first letter.
+                if let Some((ordinal, start)) = accepted
+                    && limit.label.as_ref().and_then(|l| l.ordinal) == Some(ordinal)
+                {
+                    limit.left.min(start)
+                } else {
+                    limit.left
+                }
+            })
+            // The recovered outline is sampled as a quad. It may follow a
+            // sloping gutter even when its axis-aligned bounds cross it.
+            .chain(
+                owner
+                    .filter(|c| photo.is_none() || projected.0.iter().any(|&(x, y)| x < c.left(y)))
+                    .map(|c| c.left_limit(b)),
+            )
             .chain(photo_limits.map(|(l, _)| l))
             .reduce(f32::max);
         let right = self
@@ -552,7 +669,13 @@ impl Grid {
                     && b.l < limit.right - b.h()
             })
             .map(|limit| limit.right)
-            .chain(owner.map(|c| c.right_limit(b)))
+            .chain(
+                owner
+                    .filter(|c| {
+                        photo.is_none() || projected.0.iter().any(|&(x, y)| x > c.right_at(y))
+                    })
+                    .map(|c| c.right_limit(b)),
+            )
             .chain(photo_limits.map(|(_, r)| r))
             .reduce(f32::min);
         if left.is_none() && right.is_none() {
@@ -565,7 +688,8 @@ impl Grid {
         }
         let effective = if b.l > original.l || b.r < original.r {
             let clipped = clip_to_strip(&projected, b.l, b.r);
-            writing.unproject(&clipped)
+            let fitted = photo.and_then(|p| fit_clipped_ink(p, writing, &projected, &clipped, b));
+            writing.unproject(&fitted.unwrap_or(clipped))
         } else {
             q.clone()
         };

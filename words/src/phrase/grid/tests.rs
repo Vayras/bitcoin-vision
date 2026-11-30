@@ -240,6 +240,24 @@ fn local_prefix_survives_missing_track_without_inventing_a_grid() {
 }
 
 #[test]
+fn recovery_preserves_an_independently_read_word_after_its_label() {
+    let writing = WritingFrame::Local;
+    let mut grid = Grid::default();
+    let mut label = anchor(1, 10.);
+    label.split = Some((65., b(65., 10., 70., 30.)));
+    grid.install_local_prefixes(&[label], &[], writing);
+    let proposed = b(25., 10., 105., 30.).quad();
+    let verified_word = b(41., 10., 89., 30.).quad();
+    for (ordinal, expected) in [(1, 41.), (2, 65.)] {
+        let (bounded, _, _) =
+            grid.constrain_in(&proposed, writing, 0., None, Some((ordinal, verified_word)));
+        let actual = Bounds::of(&bounded);
+        assert!((actual.l - expected).abs() < 0.001);
+        assert!((actual.r - 130.).abs() < 0.001);
+    }
+}
+
+#[test]
 fn a_digit_shaped_first_letter_beside_a_numbered_margin_stays_in_the_word() {
     let label = anchor(5, 10.);
     let mut first_letter = anchor(6, 50.);

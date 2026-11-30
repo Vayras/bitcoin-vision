@@ -558,60 +558,15 @@ pub(super) fn printed_prefix_offset(
     (separation > 3 * spread.max(8) || isolated_label).then_some(word.0 as u32)
 }
 
-/// A verified token owns the ink at the start of the original crop. Place
-/// the boundary in the measured gap so recovery can include the word's
-/// anti-aliased first stroke, even where it leans toward the label.
-pub(super) fn keep_prefix_out(
-    proposed: Quad,
-    accepted: Quad,
-    writing: WritingFrame,
-    original: &OriginalRead,
-) -> Quad {
-    let frame = writing.frame_of(&original.quad);
-    let along = |(x, y)| turn(x - frame.cx, y - frame.cy, -frame.angle).0;
-    let start = accepted
-        .0
-        .map(along)
-        .into_iter()
-        .fold(f32::INFINITY, f32::min);
-    if proposed.0.iter().all(|&p| along(p) >= start) {
-        return proposed;
-    }
-    let half = original.crop.width() as f32 / 2.;
-    let cut = (half + start).round() as usize;
-    if cut == 0 || cut >= original.crop.width() as usize {
-        return proposed;
-    }
-    let mut ink = binarise(&original.crop);
-    strip_rules(&mut ink);
-    let Some(last_label_pixel) = (0..cut).rev().find(|&x| ink.iter().any(|row| row[x])) else {
-        return proposed;
-    };
-    let label_end = last_label_pixel + 1;
-    let limit = (label_end + cut) as f32 / 2. - half;
-    let xs = proposed.0.map(along);
-    if xs.iter().all(|&x| x >= limit - 0.001) {
-        return proposed;
-    }
-    let mut bounded = proposed;
-    for i in 0..4 {
-        if xs[i] >= limit {
-            continue;
-        }
-        // Move the outside corner along the edge towards the surviving
-        // word. Retain the other corners and the inclination of that edge.
-        let j = [(i + 1) % 4, (i + 3) % 4]
-            .into_iter()
-            .max_by(|&a, &b| xs[a].total_cmp(&xs[b]))
-            .unwrap();
-        if xs[j] <= limit {
-            return accepted;
-        }
-        let t = (limit - xs[i]) / (xs[j] - xs[i]);
-        let (a, b) = (proposed.0[i], proposed.0[j]);
-        bounded.0[i] = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
-    }
-    bounded
+/// The full line and the adopted word crop agree on the literal suffix.
+pub(super) fn verified_word_start(word: &WordBox) -> Option<(u32, Quad)> {
+    let original = word.evidence.confirmed_prefix_cut()?;
+    let prefix = crate::numbering::dotted::prefix(&original.raw.text)?;
+    let Label::Exact(number) = prefix.label() else { return None };
+    let suffix = prefix.remainder.trim();
+    let read = word.raw.as_ref()?.text.trim();
+    (suffix.bytes().all(|c| c.is_ascii_alphabetic()) && !suffix.is_empty()
+        && suffix.eq_ignore_ascii_case(read)).then_some((number, word.quad))
 }
 
 fn skipped(p: &mut Prepared, reason: &str) {
@@ -1186,38 +1141,6 @@ mod tests {
                 .map(|y| (16..116).map(|x| photo.get_pixel(x, y)[0] == 50).collect())
                 .collect::<Vec<_>>();
             assert_eq!(skip_exposed_rule(&photo, frame, &ink, 16), expected);
-        }
-    }
-
-    #[test]
-    fn accepted_prefix_cut_bounds_subsequent_stroke_growth() {
-        let word = Quad([(20., 10.), (80., 10.), (80., 40.), (20., 40.)]);
-        let proposal = Quad([(0., 5.), (100., 15.), (100., 50.), (0., 40.)]);
-        let original = OriginalRead {
-            quad: Quad([(0., 10.), (80., 10.), (80., 40.), (0., 40.)]),
-            crop: GrayImage::from_fn(80, 30, |x, y| {
-                image::Luma([
-                    if (5..10).contains(&x) && (3..27).contains(&y)
-                        || (20..75).contains(&x) && (10..20).contains(&y)
-                    {
-                        0
-                    } else {
-                        255
-                    },
-                ])
-            }),
-            raw: LineRead {
-                text: "1.word".into(),
-                confidence: 1.,
-            },
-        };
-        let result = keep_prefix_out(proposal, word, WritingFrame::Local, &original);
-        let expected = [(15., 6.5), (100., 15.), (100., 50.), (15., 41.5)];
-        for ((x, y), (ex, ey)) in result.0.into_iter().zip(expected) {
-            assert!(
-                (x - ex).hypot(y - ey) < 0.0001,
-                "expected ({ex}, {ey}), got ({x}, {y})"
-            );
         }
     }
 

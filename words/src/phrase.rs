@@ -23,6 +23,7 @@ use crate::split::{Split, binarise, split_columns, strip_rules, turn, upside_dow
 use crate::vocabulary::Word;
 use crate::words::{CANON_RULE, Verdict, WordModel};
 
+mod crop_fit;
 mod cuts;
 mod decisions;
 #[cfg(test)]
@@ -2110,15 +2111,24 @@ fn read_words_inner(
         .zip(owners)
         .filter_map(|(q, p)| p.is_none().then_some(q))
         .collect();
+    let mut measured_joins = std::collections::HashSet::new();
     while let Some(join) = crate::joins::split_row_word(photo, &word_boxes, reader.writing, &scan, &kept) {
         let (left, right) = (join.owner, join.fragment);
+        if join.measured {
+            measured_joins.insert(kept[left]);
+        } else {
+            measured_joins.remove(&kept[left]);
+        }
         word_boxes[left] = join.quad;
         let fragment = kept.remove(right);
         word_boxes.remove(right);
         scan.words[fragment].set_stray_recorded(true, "word_stroke_ownership", "split_word_in_occupied_row");
         progress.settled(fragment, &scan.words[fragment]);
     }
-    for (tight, index) in word_boxes.into_iter().zip(kept) {
+    let reader_boxes = crop_fit::fit(
+        photo, reader, &mut scan.words, &kept, &word_boxes, &measured, &measured_joins,
+    );
+    for (index, tight) in kept.into_iter().zip(reader_boxes) {
         let word = &mut scan.words[index];
         if tight != word.quad {
             let p = prepare_frame_in(
@@ -2373,8 +2383,8 @@ mod tests {
 
     #[test]
     fn missing_labels_keep_their_words_in_place_in_both_traversals() {
-        // On Haller p0224 the first two labels are unresolved and the next ten
-        // read 3 through 12. Both traversals read the single column top to bottom.
+        // When the first two labels are unresolved and the next ten
+        // read 3 through 12, both traversals read the single column top to bottom.
         let mut words: Vec<_> = (0..12)
             .map(|i| {
                 let y = i as f32 * 20.;
