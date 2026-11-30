@@ -126,6 +126,7 @@ mod report;
 pub use report::DecisionFile;
 pub mod review;
 mod scanner;
+pub use detect::Quad;
 #[cfg(feature = "research")]
 pub use joins::{JoinRead, JoinTrial};
 #[cfg(feature = "research")]
@@ -138,14 +139,13 @@ pub use phrase::{
 };
 #[cfg(feature = "extent-experiment")]
 pub use scanner::Extent;
+#[cfg(feature = "research")]
+pub use scanner::check_dimensions;
+pub use scanner::decode_image;
 pub use scanner::{
     Found, Layout, ModelBytes, PhotoUp, Scan, ScanError, ScanOptions, ScanResult, Scanner,
     WordRegion, Words,
 };
-pub use detect::Quad;
-#[cfg(feature = "research")]
-pub use scanner::check_dimensions;
-pub use scanner::decode_image;
 #[cfg(feature = "research")]
 pub use split::Frame;
 #[cfg(feature = "research")]

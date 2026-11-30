@@ -152,6 +152,54 @@ fn neutral_word_runs(
         .collect()
 }
 
+/// A small detection beside a clipped word can be only the inside of its
+/// initial loop. Measure like-coloured ink across both detections against
+/// the row centres, leaving the differently coloured printed form behind.
+pub(crate) fn fragmented_pen_word(
+    photo: &RgbImage, dir: Direction, part: Rect, body: Rect,
+    neighbours: &[Rect], labels: &[Rect],
+) -> Option<Quad> {
+    let cy = center(body).1;
+    let pitch = neighbours.iter().map(|&r| (center(r).1 - cy).abs()).min_by(f32::total_cmp)?;
+    if pitch < height(body) || labels.len() < 3
+        || signature(photo, dir, labels, pitch, None).is_none() { return None; }
+    let left = part[0] - pitch;
+    let top = cy - pitch;
+    let w = (body[2] + pitch * 0.5 - left).ceil() as usize;
+    let h = (pitch * 2.).ceil() as usize;
+    if w == 0 || h == 0 || w.saturating_mul(h) > 2_000_000 { return None; }
+    let mask = GrayImage::from_fn(w as u32, h as u32, |x,y| {
+        Luma([u8::from(neutral_mark(photo, dir, left+x as f32, top+y as f32, pitch * 0.2))])
+    });
+    let bands: Vec<_> = (0..h).map(|y| ((top+y as f32-cy).abs() < pitch*0.25).then_some(0)).collect();
+    let ink = partition_ink(&mask, &bands, false);
+    let (lo,hi) = neutral_word_runs(&ink.owner, &ink.labels, w, 1, (pitch*0.22) as usize)[0]?;
+    let mut extent = empty();
+    let mut points = Vec::new();
+    let mut in_part = 0;
+    let mut in_body = 0;
+    for (i, &owner) in ink.owner.iter().enumerate() {
+        let col = i % w;
+        if owner == 0 || col < lo || col > hi { continue; }
+        let x = left + col as f32;
+        let y = top + (i / w) as f32;
+        include(&mut extent, (x,y));
+        let (px, py) = dir.to_photo((x, y));
+        points.push(imageproc::point::Point::new(px.floor() + 0.5, py.floor() + 0.5));
+        for (r,n) in [(part,&mut in_part),(body,&mut in_body)] {
+            if (r[0]..=r[2]).contains(&x) && (r[1]..=r[3]).contains(&y) { *n+=1; }
+        }
+    }
+    // Verify that the same run reaches both photographed pieces and that
+    // additional handwriting actually extends beyond the small one.
+    if in_part < 4 || in_body < in_part || extent[0] > part[0]-width(part)
+        || extent[2] < center(body).0 || lo == 0 || hi+1 == w { return None; }
+    let rect = super::min_area_rect_of(&points);
+    let word = Quad(super::clockwise(rect.map(|p| (p.x, p.y))));
+    let height = crate::split::frame_of(&word).h;
+    (height > 0.).then(|| crate::split::with_margin(&word, 1. / height))
+}
+
 fn same_row_contains(existing: Rect, candidate: Rect, sample_step: f32) -> bool {
     let h = height(candidate);
     h > 0.

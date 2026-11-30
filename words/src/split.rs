@@ -134,7 +134,7 @@ pub(crate) fn binarise_valid_with_level(
     grey: &GrayImage,
     valid: Vec<Vec<bool>>,
 ) -> (Vec<Vec<bool>>, Option<u8>) {
-    let mask = binarise_valid_accounted(grey, valid);
+    let mask = threshold_mask(grey, valid, true);
     (mask.pixels, mask.level)
 }
 
@@ -144,7 +144,11 @@ struct InkMask {
     level: Option<u8>,
 }
 
-fn binarise_valid_accounted(grey: &GrayImage, mut valid: Vec<Vec<bool>>) -> InkMask {
+fn binarise_valid_accounted(grey: &GrayImage, valid: Vec<Vec<bool>>) -> InkMask {
+    threshold_mask(grey, valid, false)
+}
+
+fn threshold_mask(grey: &GrayImage, mut valid: Vec<Vec<bool>>, correct_shadow: bool) -> InkMask {
     assert_eq!(valid.len(), grey.height() as usize);
     assert!(valid.iter().all(|row| row.len() == grey.width() as usize));
     let samples: Vec<u8> = grey
@@ -173,6 +177,17 @@ fn binarise_valid_accounted(grey: &GrayImage, mut valid: Vec<Vec<bool>>) -> InkM
     // the existing implementation (including its threshold tie behavior).
     let histogram = GrayImage::from_raw(samples.len() as u32, 1, samples).unwrap();
     let level = otsu_level(&histogram);
+    if correct_shadow {
+        if has_shadow(grey, level, Some(&valid)) {
+            if let Some(local) = normalize_paper(grey, grey.height() as usize / 4, Some(&valid)) {
+                // A threshold in the normalized image cannot classify an
+                // original-intensity sample beyond the crop boundary.
+                let mut mask = binarise_valid_accounted(&local, valid);
+                mask.level = None;
+                return mask;
+            }
+        }
+    }
     for (p, keep) in grey.pixels().zip(valid.iter_mut().flatten()) {
         *keep &= p.0[0] <= level;
     }
@@ -234,12 +249,96 @@ fn ink_in_frame(
     frame: Frame,
 ) -> Result<(Frame, InkMask), EmptySplit> {
     let (crop, valid) = level_frame(photo, quad, frame)?;
-    let mut ink = binarise_valid_accounted(&crop, valid);
+    let mut ink = threshold_mask(&crop, valid, true);
     strip_rules(&mut ink.pixels);
     if ink.empty.is_none() && !ink.pixels.iter().flatten().any(|&p| p) {
         ink.empty = Some(EmptySplit::NoInkAfterRules);
     }
     Ok((frame, ink))
+}
+
+/// Otsu can separate sunlit and shaded paper instead of separating ink from
+/// paper. A solid band of foreground as wide as the line is tall is evidence
+/// of this failure. Estimate the local paper brightness across that band and
+/// its surroundings before rethresholding. Only the ink mask is corrected.
+fn has_shadow(crop: &GrayImage, level: u8, valid: Option<&[Vec<bool>]>) -> bool {
+    let (w, h) = (crop.width() as usize, crop.height() as usize);
+    if h < 8 || w < 2 * h {
+        return false;
+    }
+    // A shadow can cross only the lower part of a line. Look for a
+    // word-height-wide patch of paper classified entirely as foreground.
+    let step = h / 4;
+    (0..=h - step).step_by(step).any(|top| {
+        let mut run = 0;
+        (0..w).any(|x| {
+            if valid.is_none_or(|v| v[top + step / 2][x])
+                && (top..top + step).all(|y| {
+                    valid.is_some_and(|v| !v[y][x])
+                        || crop.get_pixel(x as u32, y as u32)[0] <= level
+                })
+            {
+                run += 1;
+            } else {
+                run = 0;
+            }
+            run >= h
+        })
+    })
+}
+
+fn normalize_paper(
+    crop: &GrayImage,
+    step: usize,
+    valid: Option<&[Vec<bool>]>,
+) -> Option<GrayImage> {
+    let (w, h) = (crop.width() as usize, crop.height() as usize);
+    let mut paper = GrayImage::new(w.div_ceil(step) as u32, h.div_ceil(step) as u32);
+    for (tx, ty, value) in paper.enumerate_pixels_mut() {
+        let left = tx as usize * step;
+        let top = ty as usize * step;
+        let mut samples = Vec::new();
+        for y in top..(top + step).min(h) {
+            for x in left..(left + step).min(w) {
+                if valid.is_none_or(|v| v[y][x]) {
+                    samples.push(crop.get_pixel(x as u32, y as u32)[0]);
+                }
+            }
+        }
+        if samples.is_empty() {
+            return None;
+        }
+        let upper = samples.len() * 7 / 8;
+        value[0] = *samples.select_nth_unstable(upper).1;
+    }
+    let light = image::imageops::resize(
+        &paper,
+        paper.width() * step as u32,
+        paper.height() * step as u32,
+        image::imageops::FilterType::Triangle,
+    );
+    let normalized = GrayImage::from_fn(w as u32, h as u32, |x, y| {
+        let paper = light.get_pixel(x, y)[0].max(1);
+        Luma([(255. * f32::from(crop.get_pixel(x, y)[0]) / f32::from(paper)).round() as u8])
+    });
+    Some(normalized)
+}
+
+/// Measure pen in the expanded window using the same paper correction
+/// inside and outside the word. The word itself still sets the threshold.
+pub(crate) fn stroke_context(context: GrayImage, body: &GrayImage) -> (GrayImage, u8) {
+    let level = otsu_level(body);
+    if has_shadow(body, level, None) {
+        if let Some(local) = normalize_paper(&context, body.height() as usize / 4, None) {
+            let x = (local.width() - body.width()) / 2;
+            let y = (local.height() - body.height()) / 2;
+            let corrected_body =
+                image::imageops::crop_imm(&local, x, y, body.width(), body.height());
+            let corrected_level = otsu_level(&corrected_body.to_image());
+            return (local, corrected_level);
+        }
+    }
+    (context, level)
 }
 
 /// Levels and crops the frame, interpolating only the pixels it keeps.
@@ -735,6 +834,25 @@ mod tests {
     use super::*;
     use image::Rgb;
     use imageproc::geometric_transformations::rotate_about_center;
+
+    #[test]
+    fn shaded_paper_is_separated_from_letters_inside_a_leveled_polygon() {
+        let crop = GrayImage::from_fn(200, 32, |x, y| {
+            let paper = if x < 124 && y >= 8 { 80 } else { 180 };
+            let stroke = (6..26).contains(&y) && x % 25 < 4;
+            Luma([if stroke { paper / 4 } else { paper }])
+        });
+        let valid: Vec<_> = (0..32).map(|y| vec![y != 31; 200]).collect();
+        let global = binarise_valid_accounted(&crop, valid.clone());
+        assert!(global.pixels[15][60]);
+        let (pixels, level) = binarise_valid_with_level(&crop, valid);
+        assert_eq!(level, None);
+        for x in [50, 100, 150] {
+            assert!(pixels[15][x]);
+            assert!(!pixels[15][x + 10]);
+        }
+        assert!(!pixels[31].iter().any(|v| *v));
+    }
 
     fn rectangle(w: f32, h: f32, angle: f32) -> Quad {
         Quad(clockwise(

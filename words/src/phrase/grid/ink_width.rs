@@ -57,13 +57,13 @@ impl Grid {
 /// their source pixels or use model probabilities to decide which ink matters.
 pub(super) const SMALL_PIXELS: usize = 20;
 
-struct Components {
-    ids: Vec<usize>,
-    sizes: Vec<usize>,
-    bounds: Vec<[usize; 4]>, // exclusive right/bottom, indexed by component ID
+pub(super) struct Components {
+    pub(super) ids: Vec<usize>,
+    pub(super) sizes: Vec<usize>,
+    pub(super) bounds: Vec<[usize; 4]>, // exclusive right/bottom, indexed by component ID
 }
 
-fn label_components(ink: &[Vec<bool>]) -> Components {
+pub(super) fn label_components(ink: &[Vec<bool>]) -> Components {
     let h = ink.len();
     let w = ink.first().map_or(0, Vec::len);
     let mut ids = vec![0usize; w * h];

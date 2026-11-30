@@ -23,14 +23,320 @@ fn label_row_span(view: &serde_json::Value, writing: WritingFrame) -> Option<(f3
     Some((ys[0] - 0.5 * pitch, ys[ys.len() - 1] + 0.5 * pitch))
 }
 
+/// A counted window can be off by a whole row even when all its gaps look
+/// regular. Preserve the ordinal origin from the numbered guide if the
+/// complete predicted run is occupied, including the newly admitted end.
+fn numbered_span(
+    guides: &[(ColumnBounds, serde_json::Value)],
+    boxes: &[Bounds],
+    writing: WritingFrame,
+) -> Option<(f32, f32)> {
+    let count = guides.first()?.1["rows"].as_array()?.len();
+    if count < 2 || !matches!(count * guides.len(), 12 | 24) {
+        return None;
+    }
+    let mut shifted = false;
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for (column, (bounds, guide)) in guides.iter().enumerate() {
+        let rows = guide["rows"].as_array()?;
+        if rows.len() != count {
+            return None;
+        }
+        let first = rows[0]["ordinal"].as_u64()?;
+        let start = (1 + column * count) as u64;
+        let end = start + count as u64;
+        let mut measured = 0;
+        for (i, row) in rows.iter().enumerate() {
+            let ordinal = row["ordinal"].as_u64()?;
+            if ordinal != first + i as u64 {
+                return None;
+            }
+            if row["observed_label"] == true {
+                if !(start..end).contains(&ordinal) {
+                    return None;
+                }
+                measured += 1;
+            }
+        }
+        if measured < 2 {
+            return None;
+        }
+        let (lo, hi) = label_row_span(guide, writing)?;
+        let pitch = (hi - lo) / count as f32;
+        let offset = (start as f32 - first as f32) * pitch;
+        shifted |= first != start;
+        for i in 0..count {
+            let centre = lo + offset + (i as f32 + 0.5) * pitch;
+            if !boxes.iter().any(|b| {
+                let overlap = b.r.min(bounds.right_at(b.y())) - b.l.max(bounds.left(b.y()));
+                (b.y() - centre).abs() < 0.45 * pitch && overlap >= 1.2 * b.h() && b.h() > 0.
+            }) {
+                return None;
+            }
+        }
+        top = top.min(lo + offset);
+        bottom = bottom.max(hi + offset);
+    }
+    shifted.then_some((top, bottom))
+}
+
+/// Two neighboring numerals can predict too short a list on a perspective
+/// photograph. Before clipping membership to that prediction, check whether
+/// the photographed word bodies form a full run at the measured ordinals.
+fn occupied_word_span(
+    guides: &[(ColumnBounds, serde_json::Value)],
+    boxes: &[Bounds],
+    writing: WritingFrame,
+) -> Option<(f32, f32)> {
+    let mut count = None;
+    let mut span = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut extended = false;
+    for (column, (bounds, view)) in guides.iter().enumerate() {
+        let labels = view["rows"].as_array()?;
+        let members: Vec<_> = boxes.iter().enumerate().filter_map(|(i, b)| {
+            let overlap = b.r.min(bounds.right_at(b.y())) - b.l.max(bounds.left(b.y()));
+            (b.y() >= bounds.top && b.y() <= bounds.bottom && b.h() > 0.
+                && overlap >= 1.2 * b.h()).then_some(i)
+        }).collect();
+        let rows = layout::detector_rows(boxes, &members);
+        let n = rows.len();
+        if n < 2 || !matches!(n * guides.len(), 12 | 24)
+            || count.replace(n).is_some_and(|old| old != n) || labels.len() > n {
+            return None;
+        }
+        extended |= labels.len() < n;
+        let centres: Vec<_> = rows.iter().map(|ids| {
+            median(ids.iter().map(|&id| boxes[id].y()).collect())
+        }).collect();
+        let gaps: Vec<_> = centres.windows(2).map(|p| p[1] - p[0]).collect();
+        let pitch = median(gaps.clone());
+        // Half-row and double-row gaps signal a split or a vacancy.
+        if pitch <= 0. || gaps.iter().any(|g| *g <= pitch * 0.5 || *g >= pitch * 1.5) {
+            return None;
+        }
+        let mut matched = std::collections::BTreeSet::new();
+        for row in labels.iter().filter(|r| r["observed_label"] == true) {
+            let ordinal = row["ordinal"].as_u64()? as usize;
+            let i = ordinal.checked_sub(1 + column * n)?;
+            let [a, b] = serde_json::from_value::<[(f32, f32); 2]>(row["line"].clone()).ok()?;
+            let label_y = Bounds::of(&writing.project(&Quad([a, b, b, a]))).y();
+            if (label_y - centres.get(i)?).abs() >= 0.45 * pitch { return None; }
+            matched.insert(i);
+        }
+        if matched.len() < 2 { return None; }
+        span.0 = span.0.min(centres[0] - 0.5 * gaps[0]);
+        span.1 = span.1.max(centres[n - 1] + 0.5 * gaps[n - 2]);
+    }
+    extended.then_some(span)
+}
+
+// When every row has both a photographed number and a distinct word-side
+// contour, those observations fix the cells. A footer cannot stand in for
+// a missed word merely because it brings a layout cluster up to twelve.
+fn complete_numbered_rows(
+    guides: &[(ColumnBounds, serde_json::Value)],
+    anchors: &[Anchor],
+    boxes: &[Bounds],
+    writing: WritingFrame,
+    observed: &[Vec<serde_json::Value>],
+) -> Option<Vec<Vec<serde_json::Value>>> {
+    let largest = anchors
+        .iter()
+        .filter(|a| a.split.is_none())
+        .filter_map(|a| a.ordinal)
+        .max()? as usize;
+    if !matches!(largest, 12 | 24) || largest % guides.len() != 0 {
+        return None;
+    }
+    let count = largest / guides.len();
+    if count < 2 {
+        return None;
+    }
+    // An isolated dot can turn a cluster of eleven word rows into an apparent
+    // twelve-row list. Bridge unread numerals only to resolve that ambiguity.
+    // When the layout itself is incomplete, leave recovery to its own pass.
+    let dot_only_slot = observed.iter().all(|rows| rows.len() == count)
+        && observed.iter().flatten().any(|r| {
+            r["source_observations"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+                && r["dots"].as_array().is_some_and(|dots| !dots.is_empty())
+        });
+    let mut columns = Vec::new();
+    for (i, (guide, view)) in guides.iter().enumerate() {
+        let predicted = view["rows"]
+            .as_array()
+            .filter(|rows| dot_only_slot && rows.len() == count);
+        let mut measured = 0;
+        let mut ys = Vec::new();
+        for n in i * count + 1..=(i + 1) * count {
+            let mut marks = anchors.iter().filter(|a| {
+                a.split.is_none()
+                    && a.ordinal == Some(n as u32)
+                    && (a.bounds.r - guide.left(a.bounds.y())).abs() < 1.2 * a.bounds.h()
+            });
+            // A missed numeral does not invalidate all the others. Only a
+            // complete, ordinal-indexed fit can bridge it, and every proposed
+            // position must still have a distinct contour on the word side.
+            let y = if let Some(mark) = marks.next() {
+                measured += 1;
+                mark.bounds.y()
+            } else {
+                let row = &predicted?[n - i * count - 1];
+                if row["ordinal"].as_u64()? != n as u64 {
+                    return None;
+                }
+                let [a, b] = serde_json::from_value::<[(f32, f32); 2]>(row["line"].clone()).ok()?;
+                Bounds::of(&writing.project(&Quad([a, b, b, a]))).y()
+            };
+            if marks.next().is_some() || ys.last().is_some_and(|p| *p >= y) {
+                return None;
+            }
+            ys.push(y);
+        }
+        if measured < 2 || 2 * measured < count {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for (k, &y) in ys.iter().enumerate() {
+            let up = if k > 0 { y - ys[k - 1] } else { ys[1] - y };
+            let down = ys.get(k + 1).map_or(up, |v| v - y);
+            let sources: Vec<_> = boxes
+                .iter()
+                .enumerate()
+                .filter_map(|(j, b)| {
+                    let overlap = b.r.min(guide.right_at(b.y())) - b.l.max(guide.left(b.y()));
+                    (b.y() > y - 0.5 * up
+                        && b.y() < y + 0.5 * down
+                        && overlap > 0.85 * b.h()
+                        && b.h() > 0.18 * up.min(down)
+                        && b.h() < 1.8 * up.max(down))
+                    .then_some(j)
+                })
+                .collect();
+            if sources.is_empty() {
+                return None;
+            }
+            rows.push(json!({"y":y,"source_observations":sources,"dots":[]}));
+        }
+        columns.push(rows);
+    }
+    Some(columns)
+}
+
+/// Some 24-place forms contain only twelve words. Printed numbers still
+/// delimit the writing area even when their column has no handwriting.
+fn occupied_first_half(
+    guides: &[(ColumnBounds, serde_json::Value)],
+    observed: &[Vec<serde_json::Value>],
+    writing: WritingFrame,
+) -> Option<std::ops::Range<usize>> {
+    let [(_, first), (_, second)] = guides else {
+        return None;
+    };
+    let [words, empty] = observed else {
+        return None;
+    };
+    if !empty.is_empty() {
+        return None;
+    }
+    let labels = first["rows"].as_array()?;
+    if labels.len() != 12
+        || !labels
+            .iter()
+            .enumerate()
+            .all(|(i, r)| r["ordinal"].as_u64() == Some(1 + i as u64))
+        || labels
+            .iter()
+            .filter(|r| r["observed_label"] == true)
+            .count()
+            < 2
+    {
+        return None;
+    }
+    let printed: Vec<_> = second["rows"]
+        .as_array()?
+        .iter()
+        .filter(|r| r["observed_label"] == true)
+        .filter_map(|r| r["ordinal"].as_u64())
+        .collect();
+    if printed.first() != Some(&13)
+        || printed.last() != Some(&24)
+        || !printed.windows(2).all(|p| p[0] < p[1])
+    {
+        return None;
+    }
+    let centres: Option<Vec<_>> = labels
+        .iter()
+        .map(|r| {
+            let [a, b]: [(f32, f32); 2] = serde_json::from_value(r["line"].clone()).ok()?;
+            Some(Bounds::of(&writing.project(&Quad([a, b, b, a]))).y())
+        })
+        .collect();
+    let centres = centres?;
+    let pitch = median(centres.windows(2).map(|p| p[1] - p[0]).collect());
+    let start = words.windows(12).position(|window| {
+        window.iter().zip(&centres).all(|(w, c)| {
+            w["source_observations"]
+                .as_array()
+                .is_some_and(|s| !s.is_empty())
+                && (y(w) - c).abs() < 0.45 * pitch
+        })
+    })?;
+    Some(start..start + 12)
+}
+
+/// A detector may isolate a descender halfway between two numbered lines.
+/// Keep a row for each photographed word when the label guide independently
+/// accounts for every word body and the extra contour lies within a body's width.
+fn interrow_fragment(
+    rows: &[serde_json::Value], view: &serde_json::Value, boxes: &[Bounds], writing: WritingFrame,
+) -> Option<usize> {
+    let labels = view["rows"].as_array()?;
+    if labels.len() < 3 || rows.len() != labels.len() + 1
+        || labels.iter().filter(|r| r["observed_label"] == true).count() * 2 < labels.len() {
+        return None;
+    }
+    let first = labels[0]["ordinal"].as_u64()?;
+    let mut centres = Vec::new();
+    for (i, label) in labels.iter().enumerate() {
+        if label["ordinal"].as_u64()? != first + i as u64 { return None; }
+        let [a, b]: [(f32, f32); 2] = serde_json::from_value(label["line"].clone()).ok()?;
+        centres.push(Bounds::of(&writing.project(&Quad([a, b, b, a]))).y());
+    }
+    let pitch = median(centres.windows(2).map(|p| p[1]-p[0]).collect());
+    if pitch <= 0. { return None; }
+    let mut unused = None;
+    for (j, r) in rows.iter().enumerate() {
+        if centres.iter().any(|&c| (y(r) - c).abs() < pitch / 3.) { continue; }
+        if unused.replace(j).is_some() { return None; }
+    }
+    let j = unused?;
+    if j == 0 || j + 1 == rows.len() || !rows[j]["dots"].as_array()?.is_empty() { return None; }
+    if !centres.iter().zip(rows.iter().enumerate().filter(|(i, _)| *i != j))
+        .all(|(c, (_, row))| (y(row)-c).abs() < pitch / 3. && row["source_observations"].as_array().is_some_and(|s| !s.is_empty())) {
+        return None;
+    }
+    let [source] = rows[j]["source_observations"].as_array()?.as_slice() else { return None };
+    let fragment = boxes[source.as_u64()? as usize];
+    if fragment.h().max(fragment.r-fragment.l) >= pitch * 0.5 { return None; }
+    let inside_word_span = [j-1,j+1].iter().any(|&i| {
+        rows[i]["source_observations"].as_array().into_iter().flatten().filter_map(|s| s.as_u64())
+            .any(|s| { let body = boxes[s as usize]; body.l <= fragment.l && fragment.r <= body.r })
+    });
+    inside_word_span.then_some(j)
+}
+
 pub(super) fn reconcile(
     guides: &mut [(ColumnBounds, serde_json::Value)],
     all: &[Quad],
+    anchors: &[Anchor],
     writing: WritingFrame,
     trace: &mut Option<DecisionTrace>,
-) {
+) -> usize {
     if guides.is_empty() {
-        return;
+        return 0;
     }
     let boxes: Vec<_> = all
         .iter()
@@ -48,10 +354,14 @@ pub(super) fn reconcile(
     // never breaks for either. The span is every guide's rows together, not
     // each guide's own: page-12 numbers four columns of six, and a column
     // bounded by its own rows keeps a quarter of a 24-word list.
-    let list = guides
-        .iter()
-        .filter_map(|(_, view)| label_row_span(view, writing))
-        .reduce(|(t, b), (t2, b2)| (t.min(t2), b.max(b2)));
+    let measured_span = numbered_span(guides, &boxes, writing)
+        .or_else(|| occupied_word_span(guides, &boxes, writing));
+    let list = measured_span.or_else(|| {
+        guides
+            .iter()
+            .filter_map(|(_, view)| label_row_span(view, writing))
+            .reduce(|(t, b), (t2, b2)| (t.min(t2), b.max(b2)))
+    });
     for (column, view) in guides.iter_mut() {
         let mut members: Vec<usize> =
             serde_json::from_value(view["word_layout_members"].clone()).unwrap_or_default();
@@ -60,10 +370,29 @@ pub(super) fn reconcile(
             view["label_row_span"] = json!([top, bottom]);
         }
         let heights: Vec<_> = members.iter().map(|&i| boxes[i].h()).collect();
-        if heights.is_empty() {
-            continue;
-        }
-        let height = median(heights);
+        // When letter spacing breaks word clustering, measured numbers still
+        // give us a scale and a row centre. Require word-side detector ink.
+        let mut labelled_rows = Vec::new();
+        let height = if heights.is_empty() {
+            let Some(scale) = view["measured_label_height"].as_f64() else {
+                continue;
+            };
+            for row in view["rows"].as_array().into_iter().flatten() {
+                if row["observed_label"] == true {
+                    if let Ok([a, b]) =
+                        serde_json::from_value::<[(f32, f32); 2]>(row["line"].clone())
+                    {
+                        labelled_rows.push(Bounds::of(&writing.project(&Quad([a, b, b, a]))).y());
+                    }
+                }
+            }
+            if labelled_rows.len() < 2 || scale <= 0. {
+                continue;
+            }
+            scale as f32
+        } else {
+            median(heights)
+        };
         let mut added = Vec::new();
         for (i, b) in boxes.iter().enumerate() {
             let overlap = b.r.min(column.right_at(b.y())) - b.l.max(column.left(b.y()));
@@ -72,7 +401,12 @@ pub(super) fn reconcile(
                 && b.y() <= list.map_or(column.bottom, |(_, b)| b)
                 && b.h() >= 0.5 * height
                 && b.h() <= 2. * height
-                && overlap >= 1.2 * b.h()
+                && if labelled_rows.is_empty() {
+                    overlap >= 1.2 * b.h()
+                } else {
+                    overlap >= 0.45 * b.h()
+                        && labelled_rows.iter().any(|&y| (y - b.y()).abs() < height)
+                }
             {
                 members.push(i);
                 added.push(i);
@@ -166,6 +500,41 @@ pub(super) fn reconcile(
         })
         .collect();
     let original = observed.clone();
+    for ((_, view), rows) in guides.iter().zip(&mut observed) {
+        if let Some(j) = interrow_fragment(rows, view, &boxes, writing) {
+            let fragment = rows.remove(j);
+            DecisionTrace::push(trace, || json!({"rule":"interrow_detector_fragment",
+                "source_observations":fragment["source_observations"],"y":y(&fragment)}));
+        }
+    }
+    let occupied = occupied_first_half(guides, &observed, writing);
+    let active_count = if let Some(range) = occupied {
+        observed[0] = observed[0][range].to_vec();
+        observed.truncate(1);
+        DecisionTrace::push(trace, || {
+            json!({"rule":"unwritten_numbered_column",
+            "printed_ordinals":[13,24],"occupied_ordinals":[1,12]})
+        });
+        1
+    } else {
+        guides.len()
+    };
+    let guides = &mut guides[..active_count];
+    let mut numbering_restored = false;
+    if let Some(numbered) = complete_numbered_rows(guides, anchors, &boxes, writing, &observed) {
+        let agrees = numbered.iter().zip(&observed).all(|(labels, words)| {
+            let pitch = median(labels.windows(2).map(|p| y(&p[1]) - y(&p[0])).collect());
+            labels.len() == words.len()
+                && labels
+                    .iter()
+                    .zip(words)
+                    .all(|(l, w)| (y(l) - y(w)).abs() < 0.45 * pitch)
+        });
+        if !agrees {
+            observed = numbered;
+            numbering_restored = true;
+        }
+    }
     let selected = select_layout(&observed);
     if let Some(ref ranges) = selected {
         for (rows, range) in observed.iter_mut().zip(ranges) {
@@ -187,8 +556,9 @@ pub(super) fn reconcile(
             .reduce(f32::max)
             .unwrap();
         for (bounds, view) in guides.iter_mut() {
-            bounds.top = bounds.top.max(top);
-            bounds.bottom = bounds.bottom.min(bottom);
+            let (lo, hi) = measured_span.unwrap_or((bounds.top, bounds.bottom));
+            bounds.top = lo.max(top);
+            bounds.bottom = hi.min(bottom);
             view["shared_list_y_span"] = json!([bounds.top, bounds.bottom]);
         }
     }
@@ -201,7 +571,7 @@ pub(super) fn reconcile(
             "accepted":accepted,"column":column,"observed_rows":rows,
             "column_counts":counts,"total_cells":total,"allowed_totals":[12,24],
             "previous_rows":previous,"all_observed_rows":original[column],"extra_ocr_calls":0,
-            "reason":if accepted {"observed_word_and_dot_rows"} else {"layout_count_unresolved"}});
+            "reason":if numbering_restored {"complete_numbered_rows_with_word_ink"} else if accepted {"observed_word_and_dot_rows"} else {"layout_count_unresolved"}});
         DecisionTrace::push(trace, || diagnostic.clone());
         view["row_fit"] = diagnostic;
         if !accepted {
@@ -220,6 +590,7 @@ pub(super) fn reconcile(
                 "source_observations":observation["source_observations"],"dots":observation["dots"]})
         }).collect::<Vec<_>>());
     }
+    active_count
 }
 
 fn y(row: &serde_json::Value) -> f32 {
@@ -285,6 +656,47 @@ mod tests {
         json!({"line":[[10., y],[40., y]],"ordinal":ordinal,"observed_label":false})
     }
 
+    #[test]
+    fn an_empty_printed_half_preserves_the_twelve_occupied_rows() {
+        let bounds = ColumnBounds {
+            intercept: 10.,
+            slope: 0.,
+            right: 240.,
+            right_slope: 0.,
+            top: 10.,
+            bottom: 630.,
+        };
+        let printed = |start: u32| {
+            json!({"rows": (0..12).map(|i| {
+            let mut label = row(50. * (i+1) as f32, start + i as u32);
+            label["observed_label"] = json!(true);
+            label
+        }).collect::<Vec<_>>()})
+        };
+        let guides = [(bounds, printed(1)), (bounds, printed(13))];
+        let words: Vec<_> = (0..=12)
+            .map(|i| {
+                json!({"y":50.*i as f32,
+            "source_observations":[i], "dots":[]})
+            })
+            .collect();
+        assert_eq!(
+            occupied_first_half(&guides, &[words.clone(), vec![]], WritingFrame::Local),
+            Some(1..13)
+        );
+        assert!(
+            occupied_first_half(
+                &guides,
+                &[words.clone(), vec![words[1].clone()]],
+                WritingFrame::Local
+            )
+            .is_none()
+        );
+        let mut missing = words;
+        missing.remove(6);
+        assert!(occupied_first_half(&guides, &[missing, vec![]], WritingFrame::Local).is_none());
+    }
+
     /// page-18 prints a title two line-heights above row 1 and a second
     /// section a line-height below row 12, and the word block a guide's span
     /// comes from breaks for neither. The rows its numbers establish say where
@@ -301,6 +713,106 @@ mod tests {
             let y = 441. + 55.6 * i as f32;
             assert!(y >= top && y <= bottom, "row {i} at {y}");
         }
+    }
+
+    #[test]
+    fn a_footer_cannot_displace_row_one_from_a_measured_numbered_list() {
+        let bounds = ColumnBounds {
+            intercept: 10.,
+            slope: 0.,
+            right: 240.,
+            right_slope: 0.,
+            top: 86.,
+            bottom: 674.,
+        };
+        let boxes: Vec<_> = (1..=13)
+            .map(|n| Bounds {
+                l: 35.,
+                r: 180.,
+                t: 50. * n as f32 - 12.,
+                b: 50. * n as f32 + 12.,
+            })
+            .collect();
+        let rows: Vec<_> = (2..=13)
+            .map(|n| {
+                let mut r = row(50. * n as f32, n);
+                r["observed_label"] = json!((4..=12).contains(&n));
+                r
+            })
+            .collect();
+        let guide = json!({"rows":rows,"word_layout_members":(1..13).collect::<Vec<_>>()});
+        let mut guides = vec![(bounds, guide)];
+        assert!(numbered_span(&guides, &boxes[1..], WritingFrame::Local).is_none());
+        let quads: Vec<_> = boxes.iter().map(|b| b.quad()).collect();
+        reconcile(&mut guides, &quads, &[], WritingFrame::Local, &mut None);
+        let (bounds, v) = &guides[0];
+        assert_eq!(v["rows"][0]["source_observations"], json!([0]));
+        assert_eq!(v["rows"][11]["source_observations"], json!([11]));
+        assert!(bounds.top < 50. && bounds.bottom < 650.);
+    }
+
+    #[test]
+    fn an_unread_numeral_can_restore_an_occupied_row_displaced_by_a_dot() {
+        let guide = ColumnBounds {
+            intercept: 30.,
+            slope: 0.,
+            right: 240.,
+            right_slope: 0.,
+            top: 25.,
+            bottom: 625.,
+        };
+        let words: Vec<_> = (1..=12)
+            .map(|n| {
+                let y = 50. * n as f32;
+                Bounds {
+                    l: 42.,
+                    r: 180.,
+                    t: y - 15.,
+                    b: y + 15.,
+                }
+            })
+            .collect();
+        let anchors: Vec<_> = (1..=12)
+            .filter(|n| *n != 4)
+            .map(|n| Anchor {
+                source: n as usize,
+                bounds: Bounds {
+                    l: 10.,
+                    r: 29.,
+                    ..words[n as usize - 1]
+                },
+                ordinal: Some(n),
+                literal: n.to_string(),
+                confidence: 1.,
+                split: None,
+            })
+            .collect();
+        let guides = [(
+            guide,
+            json!({"rows": (1..=12).map(|n| row(n as f32 * 50., n)).collect::<Vec<_>>() }),
+        )];
+        let mut observed: Vec<_> = (0..12)
+            .filter(|i| *i != 3)
+            .map(|i| json!({"y":words[i].y(), "source_observations":[i], "dots":[]}))
+            .collect();
+        let recover = |boxes: &[Bounds], rows: &[serde_json::Value]| {
+            complete_numbered_rows(
+                &guides,
+                &anchors,
+                boxes,
+                WritingFrame::Local,
+                &[rows.to_vec()],
+            )
+        };
+        assert!(recover(&words, &observed).is_none());
+        observed.insert(8, json!({"y":475., "source_observations":[], "dots":[0]}));
+        assert_eq!(
+            recover(&words, &observed).unwrap()[0][3]["source_observations"],
+            json!([3])
+        );
+        let mut blank = words;
+        blank.remove(3);
+        assert!(recover(&blank, &observed).is_none());
     }
 
     #[test]
@@ -337,6 +849,70 @@ mod tests {
         };
         assert!(select_layout(&[rows(11), rows(12)]).is_none());
         assert!(select_layout(&[rows(12), rows(12)]).is_some());
+    }
+
+    #[test]
+    fn complete_photographed_rows_can_extend_a_short_numbered_guide() {
+        let bounds = ColumnBounds { intercept: 30., slope: 0., right: 220.,
+            right_slope: 0., top: 0., bottom: 710. };
+        let words: Vec<_> = (1..=12).map(|n| {
+            let y = 48. * n as f32 + (n * n) as f32 / 2.;
+            Bounds { l: 55., r: 175., t: y - 12., b: y + 12. }
+        }).collect();
+        let guides = |shift: f32| [(bounds, json!({"rows":(1..=10).map(|n| {
+            let mut r = row(50. * n as f32 + shift, n);
+            r["observed_label"] = json!(n == 3 || n == 4);
+            r
+        }).collect::<Vec<_>>() }))];
+        assert!(occupied_word_span(&guides(0.), &words, WritingFrame::Local).unwrap().1 > words[11].y());
+        assert!(occupied_word_span(&guides(50.), &words, WritingFrame::Local).is_none());
+        assert!(occupied_word_span(&guides(0.), &words[..11], WritingFrame::Local).is_none());
+    }
+
+    #[test]
+    fn numbered_guide_recovers_rows_of_separate_letters_without_a_word_cluster() {
+        let bounds = ColumnBounds {
+            intercept: 40.,
+            slope: 0.,
+            right: 150.,
+            right_slope: 0.,
+            top: 0.,
+            bottom: 610.,
+        };
+        let rows: Vec<_> = (1..=12)
+            .map(|n| {
+                let mut r = row(50. * n as f32, n);
+                r["observed_label"] = json!(true);
+                r
+            })
+            .collect();
+        let guide = json!({"rows":rows,"measured_label_height":20.});
+        let mut quads = Vec::new();
+        for n in 1..=12 {
+            let y = 50. * n as f32;
+            for x in [60., 84.] {
+                quads.push(
+                    Bounds {
+                        l: x,
+                        r: x + 16.,
+                        t: y - 10.,
+                        b: y + 10.,
+                    }
+                    .quad(),
+                );
+            }
+        }
+        for (input, accepted) in [(&quads[..], true), (&quads[..22], false)] {
+            let mut guides = vec![(bounds, guide.clone())];
+            reconcile(&mut guides, input, &[], WritingFrame::Local, &mut None);
+            assert_eq!(guides[0].1["row_fit"]["accepted"], accepted);
+            if accepted {
+                assert_eq!(
+                    guides[0].1["rows"][11]["source_observations"],
+                    json!([22, 23])
+                );
+            }
+        }
     }
 
     #[test]
@@ -380,7 +956,7 @@ mod tests {
             }
             .quad(),
         );
-        reconcile(&mut guides, &all, WritingFrame::Local, &mut None);
+        reconcile(&mut guides, &all, &[], WritingFrame::Local, &mut None);
         for (_, v) in &guides {
             assert_eq!(v["row_fit"]["accepted"], true);
             assert_eq!(v["rows"].as_array().unwrap().len(), 6);
@@ -433,7 +1009,7 @@ mod tests {
             c,
             json!({"rows":previous,"word_layout_members":(0..words.len()).collect::<Vec<_>>()}),
         )];
-        reconcile(&mut guides, &words, WritingFrame::Local, &mut None);
+        reconcile(&mut guides, &words, &[], WritingFrame::Local, &mut None);
         assert_eq!(guides[0].1["row_fit"]["accepted"], true);
         let rows = guides[0].1["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 12);
@@ -484,7 +1060,7 @@ mod tests {
                     .collect();
                 guides.push((c,json!({"rows":old,"word_layout_members":(first..words.len()).collect::<Vec<_>>()})));
             }
-            reconcile(&mut guides, &words, WritingFrame::Local, &mut None);
+            reconcile(&mut guides, &words, &[], WritingFrame::Local, &mut None);
             assert_eq!(guides[0].1["row_fit"]["accepted"], accepted);
             if accepted {
                 assert_eq!(

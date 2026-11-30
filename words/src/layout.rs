@@ -4,6 +4,8 @@
 use crate::detect::Quad;
 use crate::page_frame::{Direction, WritingFrame};
 
+mod reading;
+
 /// Vertical reach in box heights, unchanged from the region rule.
 pub const ROW_REACH: f32 = 1.0;
 /// Horizontal reach in box heights, unchanged from the region rule.
@@ -21,6 +23,45 @@ pub struct PageLayout {
 }
 
 impl PageLayout {
+    /// Each observed column crosses each observed row exactly once. A
+    /// selected layout may retain empty groups belonging to removed boxes.
+    pub(crate) fn complete_word_array(&self) -> bool {
+        if !matches!(self.bounds.len(), 12 | 24) { return false; }
+        let rows = self.rows.iter().filter(|row| !row.is_empty()).count();
+        let columns = self.columns.iter().filter(|col| !col.is_empty()).count();
+        if rows * columns != self.bounds.len() { return false; }
+        let mut row_of = vec![0; self.bounds.len()];
+        for (row, members) in self.rows.iter().filter(|g| !g.is_empty()).enumerate() {
+            for &i in members { row_of[i] = row; }
+        }
+        self.columns.iter().filter(|g| !g.is_empty()).all(|column| {
+            let mut occupied = vec![false; rows];
+            column.len() == rows && column.iter().all(|&i| !std::mem::replace(&mut occupied[row_of[i]], true))
+        })
+    }
+
+    /// A full column of physical rows, with one or more rows split into observations.
+    pub(crate) fn complete_column_with_fragments(&self) -> bool {
+        if !matches!(self.rows.len(), 12 | 24) || self.bounds.len() <= self.rows.len() {
+            return false;
+        }
+        // The occupied span of every row must cross the same column.
+        let (mut common_left, mut common_right) = (f32::NEG_INFINITY, f32::INFINITY);
+        for row in &self.rows {
+            let mut left = f32::INFINITY;
+            let mut right = f32::NEG_INFINITY;
+            for &i in row {
+                let bounds = self.observation_bounds(i);
+                left = left.min(bounds[0]);
+                right = right.max(bounds[2]);
+            }
+            common_left = common_left.max(left);
+            common_right = common_right.min(right);
+        }
+        common_left < common_right
+    }
+
+
     // Shared row-block owner for numbered-list completion and dot-track fits.
     // The two consumers retain their explicit word-shape thresholds.
     pub(crate) fn dominant_word_block(

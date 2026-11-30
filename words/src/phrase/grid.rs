@@ -7,9 +7,7 @@
 
 use super::{DecisionTrace, LineRead, Quad, RegionState, Stage, WritingFrame};
 use crate::read_budget::Budget;
-#[cfg(test)]
-use crate::split::binarise;
-use crate::split::{Frame, level_crop_in, strip_rules, turn};
+use crate::split::{Frame, binarise, level_crop_in, strip_rules, turn};
 use bitcoin_hashes::{Hash, sha256};
 use image::{GrayImage, RgbImage};
 use serde_json::json;
@@ -21,11 +19,13 @@ mod compact;
 mod dots;
 pub(super) mod ink_width;
 mod layout;
+mod numbered_ink;
 
 mod overlap_ink;
 mod partition;
 mod recovery;
 mod retention;
+pub(super) use retention::paper_companions;
 mod rows;
 mod ruling;
 #[cfg(feature = "onnx")]
@@ -41,11 +41,15 @@ struct Bounds {
 
 impl Bounds {
     fn of(q: &Quad) -> Self {
+        Self::from_points(&q.0)
+    }
+
+    fn from_points(points: &[(f32, f32)]) -> Self {
         Self {
-            l: q.0.iter().map(|p| p.0).fold(f32::INFINITY, f32::min),
-            t: q.0.iter().map(|p| p.1).fold(f32::INFINITY, f32::min),
-            r: q.0.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max),
-            b: q.0.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max),
+            l: points.iter().map(|p| p.0).fold(f32::INFINITY, f32::min),
+            t: points.iter().map(|p| p.1).fold(f32::INFINITY, f32::min),
+            r: points.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max),
+            b: points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max),
         }
     }
     fn w(self) -> f32 {
@@ -108,6 +112,52 @@ pub(crate) fn separate_pen_outline(
     stroke_box::compact_outline(fit, &hull, &nearby, context)
 }
 
+/// Intersect the detected outline with the legal word strip. A bounding
+/// rectangle of this intersection would include ink outside the input quad.
+fn clip_to_strip(q: &Quad, left: f32, right: f32) -> Quad {
+    let mut polygon = q.0.to_vec();
+    for (edge, sign) in [(left, 1.), (right, -1.)] {
+        let mut clipped = Vec::with_capacity(polygon.len() + 1);
+        for (&a, &b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+            let da = sign * (a.0 - edge);
+            let db = sign * (b.0 - edge);
+            if da >= 0. {
+                clipped.push(a);
+            }
+            if (da < 0. && db > 0.) || (da > 0. && db < 0.) {
+                let t = (edge - a.0) / (b.0 - a.0);
+                clipped.push((edge, a.1 + t * (b.1 - a.1)));
+            }
+        }
+        polygon = clipped;
+    }
+    // The public crop has four corners. For a clipped triangle, bisect an
+    // edge. For five or six corners, keep the inscribed four with most area.
+    if let [a, b, c] = polygon.as_slice() {
+        let mid = ((a.0 + b.0) / 2., (a.1 + b.1) / 2.);
+        return Quad([*a, mid, *b, *c]);
+    }
+    if let [a, b, c, d] = polygon.as_slice() {
+        return Quad([*a, *b, *c, *d]);
+    }
+    let mut best = None;
+    let mut best_area = -1.;
+    for (i, &a) in polygon.iter().enumerate() {
+        for (j, &b) in polygon.iter().enumerate().skip(i + 1) {
+            for (k, &c) in polygon.iter().enumerate().skip(j + 1) {
+                for &d in &polygon[k + 1..] {
+                    let area = ((c.0 - a.0) * (d.1 - b.1) - (c.1 - a.1) * (d.0 - b.0)).abs();
+                    if area > best_area {
+                        best_area = area;
+                        best = Some(Quad([a, b, c, d]));
+                    }
+                }
+            }
+        }
+    }
+    best.unwrap_or(*q)
+}
+
 #[derive(Clone, Debug)]
 struct Anchor {
     source: usize,
@@ -117,6 +167,105 @@ struct Anchor {
     confidence: f32,
     // Separator and associated word's footprint in page coordinates.
     split: Option<(f32, Bounds)>,
+}
+
+// On a complete grid, a sloping separator can cross a numeral even though
+// several independent word detections start on the far side of the same gap.
+fn measured_word_start(
+    view: &serde_json::Value,
+    source: usize,
+    mark: Bounds,
+    start: f32,
+    anchors: &[Anchor],
+    all: &[Quad],
+    writing: WritingFrame,
+) -> bool {
+    let Some(rows) = view["rows"].as_array() else {
+        return false;
+    };
+    let only_source = |row: &serde_json::Value| {
+        let [id] = row["source_observations"].as_array()?.as_slice() else {
+            return None;
+        };
+        usize::try_from(id.as_u64()?).ok()
+    };
+    let Some(row) = rows.iter().find(|r| only_source(r) == Some(source)) else {
+        return false;
+    };
+    let Some(number) = row["ordinal"].as_u64() else {
+        return false;
+    };
+    let h = mark.h();
+    // Associate a separately detected numeral with the writing on its row.
+    let read_label = anchors.iter().any(|a| {
+        let Some(n) = a.ordinal else {
+            return false;
+        };
+        a.split.is_none()
+            && a.literal.ends_with('.')
+            && (n >= 10) == (number >= 10)
+            && (a.bounds.l - mark.l).abs() < 0.6 * h
+            && (a.bounds.r - mark.r).abs() < 0.6 * h
+            && (a.bounds.h() - h).abs() < 0.35 * h
+            && rows.iter().any(|r| {
+                r["ordinal"].as_u64() == Some(n.into())
+                    && only_source(r).and_then(|id| all.get(id)).is_some_and(|q| {
+                        let word = Bounds::of(&writing.project(q));
+                        (word.y() - a.bounds.y()).abs() < 0.65 * word.h()
+                    })
+            })
+    });
+    if !read_label {
+        return false;
+    }
+    rows.iter()
+        .filter_map(only_source)
+        .filter(|&id| id != source)
+        .filter_map(|id| all.get(id))
+        .map(|q| Bounds::of(&writing.project(q)))
+        .filter(|b| b.w() > 2.0 * h && (b.l - start).abs() < 0.65 * h)
+        .take(2)
+        .count()
+        == 2
+}
+
+fn adjacent_number_field(
+    guide: &serde_json::Value,
+    source: usize,
+    prefix: Bounds,
+    anchors: &[Anchor],
+) -> bool {
+    let Some(rows) = guide["rows"].as_array() else {
+        return false;
+    };
+    let ordinal = |observation: usize| {
+        rows.iter().find_map(|row| {
+            let [id] = row["source_observations"].as_array()?.as_slice() else {
+                return None;
+            };
+            if id.as_u64()? != observation as u64 {
+                return None;
+            }
+            row["ordinal"].as_u64()
+        })
+    };
+    let Some(number) = ordinal(source).filter(|&n| n >= 10) else {
+        return false;
+    };
+    let tolerance = 0.20 * prefix.h();
+    anchors.iter().any(|anchor| {
+        let Some(n) = anchor.ordinal.map(u64::from) else {
+            return false;
+        };
+        n >= 10
+            && (1..=2).contains(&number.abs_diff(n))
+            && anchor.literal.ends_with('.')
+            && anchor.split.is_some()
+            && ordinal(anchor.source) == Some(n)
+            && (anchor.bounds.l - prefix.l).abs() < tolerance
+            && (anchor.bounds.r - prefix.r).abs() < tolerance
+            && (anchor.bounds.h() - prefix.h()).abs() < tolerance
+    })
 }
 
 #[derive(Debug)]
@@ -161,6 +310,7 @@ struct Envelope {
     top_supported: bool,
     bottom_supported: bool,
     terminal_label: bool,
+    isolated_after_complete_list: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,6 +366,9 @@ pub(super) struct Grid {
     row_support: Vec<Vec<Option<retention::Cell>>>,
     // Exact assembled extents, not invented grid cells or ordinal positions.
     compact_words: Vec<Quad>,
+    measured_rows: Vec<numbered_ink::MeasuredRow>,
+    numbered_fields: Vec<(u32, Bounds)>,
+    occupied_list_top: Option<(f32, f32)>,
     // A label track is excluded geometrically, even if this particular label
     // was misread. Width is measured from the supporting label observations.
     gutters: Vec<(ColumnBounds, f32)>,
@@ -292,7 +445,31 @@ impl Grid {
             };
             // Preserve existing supported ambiguous-dot handling. Without a
             // track, require an actual numeric prefix, not a shaped glyph/dot.
-            let apply = in_track || a.ordinal.is_some();
+            // A detached first letter can read as a digit (e.g. b as 6).
+            // If this word already has a separately observed numeral in its
+            // column's gutter, the letter cannot be a second row label.
+            let already_numbered = !in_track && self.gutters.iter().any(|(guide, width)| {
+                guide.owns(word) && a.bounds.l >= guide.left(a.bounds.y())
+                    && anchors.iter().any(|label| {
+                        let edge = guide.left(label.bounds.y());
+                        let centre = (label.bounds.l + label.bounds.r) * 0.5;
+                        label.split.is_none() && label.ordinal.is_some()
+                            && (edge - width..=edge).contains(&centre)
+                            && (word.t..=word.b).contains(&label.bounds.y())
+                    })
+            });
+            // A digit-shaped initial can give a confident OCR read inside the
+            // writing field. A separate label track has already numbered this
+            // row. Only let the local read contradict it from the label side.
+            let conflicting_initial = a.ordinal.is_some_and(|number| {
+                self.supported_cell_at((word.l + word.r) * 0.5, word.y())
+                    .is_some_and(|(_, _, cell)| {
+                        cell.ordinal.is_some_and(|row_number| row_number != number)
+                            && a.bounds.l >= cell.bounds.l && a.bounds.r <= cell.bounds.r
+                            && a.bounds.y() >= cell.bounds.t && a.bounds.y() < cell.bounds.b
+                    })
+            });
+            let apply = in_track || (a.ordinal.is_some() && !already_numbered && !conflicting_initial);
             DecisionTrace::push(&mut self.decisions, || {
                 json!({"rule":"grid_local_prefix", "status":"evaluated",
                     "source_observation":a.source,"literal":a.literal,"confidence":a.confidence,
@@ -301,6 +478,8 @@ impl Grid {
                     "column_track_support":in_track,"applied":apply,"extra_ocr_calls":0,
                     "reason":if in_track {"supported_track_and_read_prefix"}
                         else if apply {"numeric_prefix_and_local_source_gap"}
+                        else if conflicting_initial {"digit_inside_differently_numbered_word_cell"}
+                        else if already_numbered {"standalone_numeral_beside_word"}
                         else {"ambiguous_prefix_without_track"}})
             });
             if apply {
@@ -337,14 +516,15 @@ impl Grid {
     }
 
     /// All read owners, including union/extent repair, use this same constraint.
-    /// Only x is clipped; top/bottom and their normal reader margin are retained.
+    /// Clip along the writing axis while preserving the input outline.
     pub(super) fn constrain(
         &self,
         q: &Quad,
         writing: WritingFrame,
         margin: f32,
     ) -> (Quad, Frame, bool) {
-        let mut b = Bounds::of(&writing.project(q));
+        let projected = writing.project(q);
+        let mut b = Bounds::of(&projected);
         let original = b;
         let owner = self
             .columns
@@ -384,7 +564,8 @@ impl Grid {
             return (q.clone(), writing.crop_frame(q, margin), false);
         }
         let effective = if b.l > original.l || b.r < original.r {
-            writing.unproject(&b.quad())
+            let clipped = clip_to_strip(&projected, b.l, b.r);
+            writing.unproject(&clipped)
         } else {
             q.clone()
         };
@@ -439,10 +620,19 @@ impl Grid {
         {
             return Some("confirmed_standalone_label");
         }
+        // With every numbered row occupied, a separate text line above
+        // the first cell can be a heading even when it is a single word.
+        if self
+            .occupied_list_top
+            .is_some_and(|(top, first)| b.y() < top && b.b < first && b.w() > b.h())
+        {
+            return Some("above_occupied_numbered_rows");
+        }
         // No horizontal exclusion: a partial/unsupported second column must
         // remain available. A half-row uncertainty band protects boundary ink.
         // Below the final observed ordinal, a distant single word may be a
-        // missed continuation: require prose/wide-line evidence there. This
+        // missed continuation. A complete numbered list with a lone later
+        // contour also establishes its end independently of OCR. This
         // uses literal structure, never membership in the closed vocabulary.
         let prose = read.is_some_and(|s| {
             s.split_whitespace()
@@ -458,7 +648,11 @@ impl Grid {
                 (e.top_supported && b.b < e.bounds.t - if prose { 0. } else { 0.5 * e.step })
                     || (e.terminal_label
                         && b.t > e.bounds.b + 0.5 * e.step
-                        && (prose || b.w() > 1.5 * e.bounds.w()))
+                        && (prose
+                            || b.w() > 1.5 * e.bounds.w()
+                            || (e.isolated_after_complete_list
+                                && b.w() > b.h()
+                                && b.r.min(e.bounds.r) - b.l.max(e.bounds.l) > 0.5 * b.w())))
             })
         {
             return Some("outside_supported_list_rows");
@@ -589,6 +783,50 @@ fn fit_minimum(anchors: &[Anchor], minimum: usize) -> Vec<Column> {
     result
 }
 
+/// A partial printed list can establish where a label ends on the immediately
+/// adjacent row even when the page as a whole has no accepted grid. Predict
+/// from three consecutive isolated prefix reads and require that prediction
+/// to fall in the measured paper gap on this row.
+fn adjacent_prefix_separator(
+    column: &Column,
+    anchors: &[Anchor],
+    mark: Bounds,
+    gap: std::ops::Range<f32>,
+) -> Option<f32> {
+    let (origin, pitch) = column.rows?;
+    let n = ((mark.y() - origin) / pitch).round() as i32;
+    if !(1..=24).contains(&n)
+        || (mark.y() - (origin + n as f32 * pitch)).abs() > column.height / 2.
+        || (mark.r - (column.intercept + column.slope * mark.y())).abs() > column.height
+        || mark.w() > 2.2 * column.height
+        || gap.end - gap.start < column.height
+    {
+        return None;
+    }
+    for direction in [-1, 1] {
+        let mut points = Vec::new();
+        for distance in 1..=3 {
+            let expected = n + direction * distance;
+            let found = column
+                .anchors
+                .iter()
+                .map(|&index| &anchors[index])
+                .find(|a| a.ordinal.map(i64::from) == Some(i64::from(expected)) && a.split.is_some());
+            if let Some(a) = found {
+                points.push((a.bounds.y(), a.split?.0));
+            }
+        }
+        if points.len() == 3 {
+            let (base, slope) = regress(&points)?;
+            let cut = base + slope * mark.y();
+            if gap.contains(&cut) {
+                return Some(cut);
+            }
+        }
+    }
+    None
+}
+
 /// Spend scarce reads establishing an unsupported coherent track, rather than
 /// repeatedly confirming a column which already has enough independent labels.
 /// Proposal geometry only ranks reads: it never authorises a cut or exclusion.
@@ -639,10 +877,9 @@ fn prefix_ink(ink: Vec<Vec<bool>>) -> Option<(Bounds, f32)> {
     prefix_ink_ranked(ink, true)
 }
 
-fn prefix_ink_ranked(mut ink: Vec<Vec<bool>>, require_rise: bool) -> Option<(Bounds, f32)> {
-    strip_rules(&mut ink);
+fn ink_spans(ink: &[Vec<bool>]) -> Vec<Bounds> {
     let height = ink.len();
-    let width = ink.first()?.len();
+    let width = ink.first().map_or(0, Vec::len);
     let mut spans = Vec::new();
     let mut x = 0usize;
     while x < width {
@@ -668,6 +905,65 @@ fn prefix_ink_ranked(mut ink: Vec<Vec<bool>>, require_rise: bool) -> Option<(Bou
             b: bottom as f32,
         });
     }
+    spans
+}
+
+/// Reframe a small numeral and its period at their own height. The first
+/// word stroke must be across the same paper gap as the original cut.
+pub(super) struct NumeralAndPeriod {
+    pub token: GrayImage,
+    pub digit_crop_width: u32,
+    pub word_cut: u32,
+}
+
+pub(super) fn numeral_and_period(crop: &GrayImage, cut: u32) -> Option<NumeralAndPeriod> {
+    let mut ink = binarise(crop);
+    strip_rules(&mut ink);
+    let spans = ink_spans(&ink);
+    let [digit, dot, word, ..] = spans.as_slice() else {
+        return None;
+    };
+    let gap = word.l - dot.r;
+    if !(dot.r..=word.l).contains(&(cut as f32))
+        || digit.w() > digit.h()
+        || dot.h().max(dot.w()) > digit.h() / 2.
+        || dot.y() < digit.y()
+        || (digit.b - dot.b).abs() > digit.h() / 3.
+        || gap <= (dot.l - digit.r).max(dot.w())
+        || word.h() < digit.h() * 0.5
+    {
+        return None;
+    }
+    let mid = (dot.r + gap / 2.).round() as u32;
+    let pad = (0.15 * digit.h()).ceil().max(1.) as u32;
+    let left = (digit.l as u32).saturating_sub(pad);
+    let top = (digit.t.min(dot.t) as u32).saturating_sub(pad);
+    let right = (dot.r as u32 + pad).min(mid);
+    let bottom = (digit.b.max(dot.b) as u32 + pad).min(crop.height());
+    let token = image::imageops::crop_imm(crop, left, top, right - left, bottom - top);
+    let digit_right = (digit.r as u32 + pad).min(dot.l as u32);
+    Some(NumeralAndPeriod {
+        token: token.to_image(),
+        digit_crop_width: digit_right - left,
+        word_cut: mid,
+    })
+}
+
+/// Compare a candidate separator with the pen gaps inside its own suffix.
+/// Two other gaps of comparable size are evidence of spaced handwriting.
+fn ordinary_letter_gap(ink: &[Vec<bool>], prefix: Bounds, gap: f32) -> bool {
+    ink_spans(ink)
+        .windows(2)
+        .filter(|p| p[0].l >= prefix.r + gap - 1. && p[1].l - p[0].r >= 0.75 * gap)
+        .take(2)
+        .count()
+        == 2
+}
+
+fn prefix_ink_ranked(mut ink: Vec<Vec<bool>>, require_rise: bool) -> Option<(Bounds, f32)> {
+    strip_rules(&mut ink);
+    let height = ink.len();
+    let spans = ink_spans(&ink);
     let mut p = *spans.first()?;
     let mut best = None;
     for next in spans.iter().skip(1) {
@@ -694,32 +990,7 @@ fn prefix_ink_ranked(mut ink: Vec<Vec<bool>>, require_rise: bool) -> Option<(Bou
 fn dotted_prefix_ink(mut ink: Vec<Vec<bool>>) -> Option<(Bounds, f32)> {
     strip_rules(&mut ink);
     let height = ink.len();
-    let width = ink.first()?.len();
-    let mut spans = Vec::new();
-    let mut x = 0;
-    while x < width {
-        if !ink.iter().any(|r| r[x]) {
-            x += 1;
-            continue;
-        }
-        let l = x;
-        let (mut t, mut b) = (height, 0);
-        while x < width && ink.iter().any(|r| r[x]) {
-            for (y, row) in ink.iter().enumerate() {
-                if row[x] {
-                    t = t.min(y);
-                    b = b.max(y + 1);
-                }
-            }
-            x += 1;
-        }
-        spans.push(Bounds {
-            l: l as f32,
-            r: x as f32,
-            t: t as f32,
-            b: b as f32,
-        });
-    }
+    let spans = ink_spans(&ink);
     let mut head = *spans.first()?;
     let line_top = spans.iter().map(|b| b.t).fold(f32::INFINITY, f32::min);
     let line_bottom = spans.iter().map(|b| b.b).fold(f32::NEG_INFINITY, f32::max);
@@ -747,6 +1018,61 @@ fn dotted_prefix_ink(mut ink: Vec<Vec<bool>>) -> Option<(Bounds, f32)> {
     None
 }
 
+/// A numeral read can be correct even when its OCR crop includes the first
+/// letter. Locate the observed period on the unfiltered mask: small-component
+/// filtering can erase both the printed period and a handwritten i dot.
+fn confirmed_period_gap(
+    mut ink: Vec<Vec<bool>>,
+    digits: usize,
+    proposed: Bounds,
+) -> Option<(Bounds, f32)> {
+    strip_rules(&mut ink);
+    let spans = ink_spans(&ink);
+    let numeral = spans.get(..digits)?;
+    let mut label = *numeral.first()?;
+    for digit in &numeral[1..] {
+        if digit.h() < 0.5 * label.h() || digit.l - label.r > 0.5 * label.h() {
+            return None;
+        }
+        label.r = digit.r;
+        label.t = label.t.min(digit.t);
+        label.b = label.b.max(digit.b);
+    }
+    let dot = spans.get(digits)?;
+    let after_period = spans.get(digits + 1..)?;
+    let first = after_period.first()?;
+    let diameter = dot.w().max(dot.h());
+    let gap = first.l - dot.r;
+    // A printed writing line can begin in the gap and break into short
+    // horizontal runs. Only skip ink below the numeral that follows the
+    // same thin line, and still require a tall stroke inside the proposal.
+    let mut following = after_period.iter();
+    if first.t >= dot.b && first.h() <= diameter && first.w() >= 4. * first.h() {
+        following.next();
+        while following.as_slice().first().is_some_and(|s| {
+            s.t >= first.t - 1. && s.b <= first.b + 1. && s.h() <= first.h() + 1.
+        }) {
+            following.next();
+        }
+    }
+    let next = following.next()?;
+    if diameter < 2.
+        || diameter > 0.4 * label.h()
+        || dot.w().min(dot.h()) * 3. < diameter
+        || dot.t < label.y()
+        || (label.b - dot.b).abs() > 0.25 * label.h()
+        || dot.l - label.r > 0.5 * label.h()
+        || gap <= (dot.l - label.r).max(diameter)
+        || next.h() < 0.5 * label.h()
+        || next.l >= proposed.r
+    {
+        return None;
+    }
+    label.r = dot.r;
+    label.b = label.b.max(dot.b);
+    Some((label, gap))
+}
+
 fn from_crop(b: Bounds, f: Frame, writing: WritingFrame) -> Bounds {
     let q = Quad(b.quad().0.map(|(x, y)| {
         let (dx, dy) = turn(x - f.w.round() / 2., y - f.h.round() / 2., f.angle);
@@ -759,7 +1085,7 @@ fn source_ink(photo: &RgbImage, q: &Quad, f: Frame, crop: &GrayImage) -> Vec<Vec
     source_ink_with_level(photo, q, f, crop).0
 }
 
-fn source_ink_with_level(
+pub(super) fn source_ink_with_level(
     photo: &RgbImage,
     q: &Quad,
     f: Frame,
@@ -948,7 +1274,7 @@ fn column_guides(
         }
         let bounds=ColumnBounds { right_slope: 0.,intercept:c.intercept,slope:c.slope,right,top,bottom};
         let q=writing.unproject(&bounds.quad());
-        (bounds,json!({"quad":q.0,"rows":drawn,"display_only":minimum<3,"supports":c.anchors.len(),"observed_y_span":observed}))
+        (bounds,json!({"quad":q.0,"rows":drawn,"display_only":minimum<3,"supports":c.anchors.len(),"measured_label_height":c.height,"observed_y_span":observed}))
     }).filter(|(b,_)| b.right>b.left(b.top).max(b.left(b.bottom))+1.).collect();
     // These are columns of ONE list, not independent little lists bounded by
     // whichever labels happened to read successfully. Share the observed list
@@ -1000,6 +1326,17 @@ fn column_guides(
             }
         }
         bounds.intercept -= shift;
+        // The leftmost measured label pixel in this track, expressed at y=0.
+        // Keep the entire box outside the preceding word domain at either end.
+        view["label_left_intercept"] = json!(
+            c.anchors
+                .iter()
+                .map(|&i| {
+                    let label = anchors[i].bounds;
+                    label.l - (bounds.slope * label.t).max(bounds.slope * label.b) - 1.
+                })
+                .reduce(f32::min)
+        );
         view["separator_corridor_shift"] = json!(shift);
         view["label_gutter_width"] = json!(
             c.anchors
@@ -1083,6 +1420,8 @@ pub(super) fn build(
     let mut anchors = Vec::new();
     let mut display_anchors = Vec::new();
     let mut proposals = Vec::new();
+    let mut spaced_prefixes = Vec::new();
+    let mut dotted_prefixes = std::collections::HashSet::new();
     for (source, q) in ordinary {
         let bounds = Bounds::of(&writing.project(q));
         let f = writing.crop_frame(q, margin);
@@ -1132,14 +1471,22 @@ pub(super) fn build(
             let mut ink = source_ink(photo, q, f, &crop);
             strip_rules(&mut ink);
             let (removed_components, removed_pixels) = ink_width::filter_small(&mut ink);
-            let proposal = dotted_prefix_ink(ink.clone())
+            let dotted = dotted_prefix_ink(ink.clone());
+            if dotted.is_some() {
+                dotted_prefixes.insert(*source);
+            }
+            let proposal = dotted
                 .or_else(|| prefix_ink(ink.clone()))
-                .or_else(|| prefix_ink_ranked(ink, false));
+                .or_else(|| prefix_ink_ranked(ink.clone(), false));
+            let ordinary_gap = proposal.is_some_and(|(p, g)| ordinary_letter_gap(&ink, p, g));
+            if ordinary_gap {
+                spaced_prefixes.push(*source);
+            }
             DecisionTrace::push(&mut grid.decisions, || {
                 json!({"rule":"grid_prefix_components","status":"evaluated",
                     "source_observation":source,"small_cutoff":ink_width::SMALL_PIXELS,
                     "connectivity":8,"removed_components":removed_components,
-                    "removed_pixels":removed_pixels,"proposal_found":proposal.is_some(),
+                    "removed_pixels":removed_pixels,"proposal_found":proposal.is_some(),"ordinary_letter_gap":ordinary_gap,
                     "mask_only":true,"recognition_pixels_changed":false})
             });
             if let Some((p, gap)) = proposal {
@@ -1147,6 +1494,9 @@ pub(super) fn build(
             }
         }
     }
+    // Display anchors include dimmer standalone reads. Multiple aligned
+    // numerals establish the rail before any isolated letter is tested.
+    let standalone_columns = fit(&display_anchors);
     schedule(&mut proposals, &anchors, writing);
     DecisionTrace::push(&mut grid.decisions, || {
         json!({"rule":"grid_prefix_schedule","status":"evaluated",
@@ -1156,6 +1506,8 @@ pub(super) fn build(
     });
     let all_proposals = proposals.clone();
     let mut read_sources = Vec::new();
+    let mut uncertain_numerals = HashMap::new();
+    let mut letter_prefixes = Vec::new();
     for (source, q, f, p, gap) in proposals {
         let pad = 0.15 * p.h();
         let l = (p.l - pad).floor().max(0.) as u32;
@@ -1177,7 +1529,41 @@ pub(super) fn build(
         let crop = image::imageops::crop_imm(&whole, l, t, r - l, b - t).to_image();
         let _read_time = crate::timing::span("phrase.label_grid.prefix_ocr");
         let read = recognise(&crop)?;
-        let accepted = numeric(&read);
+        let candidate = numeric(&read);
+        let word_box = Bounds::of(&writing.project(&q));
+        let already_labeled = candidate.is_some()
+            && standalone_columns.iter().any(|column| {
+                column.anchors.iter().any(|&k| {
+                    let a = &display_anchors[k];
+                    let mark = a.bounds;
+                    a.ordinal.is_some()
+                        && word_box.l >= mark.r
+                        && word_box.l - mark.r <= 2.5 * mark.h()
+                        && (mark.y() - word_box.y()).abs() < 0.65 * mark.h()
+                })
+            });
+        // Preserve the read budget and ordering. This veto only decides
+        // whether to apply the proposed cut to this very observation.
+        let accepted = candidate.filter(|_| !already_labeled);
+        if already_labeled {
+            letter_prefixes.push(source);
+        }
+
+        let literal = read.text.trim();
+        let digits = literal.strip_suffix('.').unwrap_or(literal);
+        if accepted.is_none() && !already_labeled && !spaced_prefixes.contains(&source)
+            && !digits.is_empty() && digits.len() <= 2 && digits.bytes().all(|c| c.is_ascii_digit())
+            && let Ok(number) = digits.parse::<u32>()
+        {
+            uncertain_numerals.insert(source, (number, digits.len()));
+        }
+        if read.confidence.is_finite()
+            && read.confidence >= 0.9
+            && !literal.is_empty()
+            && literal.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            letter_prefixes.push(source);
+        }
         read_sources.push(source);
         let bounds = from_crop(p, f, writing);
         let (rx, ry) = turn(
@@ -1189,10 +1575,17 @@ pub(super) fn build(
             json!({"rule":"grid_prefix_read",
             "source_observation":source,"status":"evaluated","quad":writing.unproject(&bounds.quad()).0,
             "literal":read.text,"confidence":read.confidence,"accepted":accepted.is_some(),
-            "orientation_degrees":f.angle,"pixels":(r-l)*(b-t),
+            "orientation_degrees":f.angle,"pixels":(r-l)*(b-t),"already_labeled":already_labeled,
             "reader_frame":{"cx":f.cx+rx,"cy":f.cy+ry,"width":r-l,"height":b-t,"angle_degrees":f.angle}})
         });
         if let Some(ordinal) = accepted {
+            let corrected = if ordinal.is_some() && literal.ends_with('.') {
+                confirmed_period_gap(source_ink(photo, &q, f, &whole), digits.len(), p)
+            } else {
+                None
+            };
+            let (p, gap) = corrected.unwrap_or((p, gap));
+            let bounds = from_crop(p, f, writing);
             let mut word = Bounds::of(&writing.project(&q));
             let cut = from_crop(
                 Bounds {
@@ -1217,28 +1610,114 @@ pub(super) fn build(
         }
     }
     let _fit_time = crate::timing::span("phrase.label_grid.fit");
+    let mut unverified_digit = None;
+    // A single bare digit cut out of a page of otherwise unnumbered writing
+    // can be the first letter of a word. Compare the whole observation while
+    // the original pixels are available, before installing a permanent cut.
+    if let [a] = anchors.as_slice()
+        && a.split.is_some()
+        && a.literal.trim().bytes().all(|b| b.is_ascii_digit())
+        && display_anchors.is_empty()
+        && !dotted_prefixes.contains(&a.source)
+        && let Some((_, q, frame, _, _)) = all_proposals.iter().find(|p| p.0 == a.source)
+    {
+        let keep_whole = if budget.crop(crate::read_budget::pixels_ceil(*frame)?).is_ok() {
+            budget.ocr()?;
+            let crop = word_crop(photo, *frame, q, margin);
+            let read = recognise(&crop)?;
+            let literal = read.text.trim();
+            let whole_word = read.confidence >= 0.9 && read.confidence > a.confidence
+                && literal.len() >= 2 && literal.bytes().all(|b| b.is_ascii_alphabetic());
+            DecisionTrace::push(&mut grid.decisions, || {
+                json!({"rule":"isolated_numeric_prefix","source_observation":a.source,
+                       "whole_literal":literal,"whole_confidence":read.confidence,
+                       "prefix_confidence":a.confidence,"kept_whole_word":whole_word})
+            });
+            grid.cache.lock().unwrap().insert(key(&crop), read);
+            whole_word
+        } else {
+            // Keep the observation available while fitting separators. The other
+            // rows can still establish that this glyph occupies a label gutter.
+            if a.literal.trim().len() == 1 {
+                unverified_digit = Some((a.source, a.bounds));
+            }
+            false
+        };
+        if keep_whole {
+            letter_prefixes.push(a.source);
+            anchors.clear();
+        }
+    }
     display_anchors.extend(anchors.iter().filter(|a| a.split.is_some()).cloned());
     let mut columns = fit(&anchors);
     // The same two-anchor, spatially fitted grid that is drawn is enforced.
     // Confidence of an individual later label cannot exempt its gutter.
     let mut guides = column_guides(&display_anchors, all, writing, 2);
-    dots::reconcile(
+    let dot_gaps = dots::reconcile(
         photo,
         all,
         writing,
         &mut guides,
         &mut grid.decisions,
-        !anchors.is_empty(),
+        &anchors,
     );
+    if let Some((source, bounds)) = unverified_digit {
+        let y = bounds.y();
+        let cx = (bounds.l + bounds.r) * 0.5;
+        let in_numbered_margin = guides.iter().any(|(guide, view)| {
+            view["method"] == "dot_track_boundary"
+                && (guide.top..=guide.bottom).contains(&y)
+                && view["label_gutter_width"].as_f64().is_some_and(|width| {
+                    let edge = guide.left(y);
+                    (edge - width as f32..=edge).contains(&cx)
+                })
+        });
+        DecisionTrace::push(&mut grid.decisions, || json!({
+            "rule":"isolated_numeric_prefix", "source_observation":source,
+            "reason":"whole_read_budget", "in_measured_label_gutter":in_numbered_margin,
+            "kept_whole_word":!in_numbered_margin
+        }));
+        if !in_numbered_margin {
+            letter_prefixes.push(source);
+            anchors.clear();
+            display_anchors.clear();
+        }
+    }
     layout::complete(
         &mut guides,
         all,
         writing,
         &all_proposals,
         !anchors.is_empty(),
+        &letter_prefixes,
+        &spaced_prefixes,
     );
-    rows::reconcile(&mut guides, all, writing, &mut grid.decisions);
+    let occupied_columns = rows::reconcile(
+        &mut guides,
+        all,
+        &display_anchors,
+        writing,
+        &mut grid.decisions,
+    );
+    let has_unused_column = occupied_columns < guides.len();
+    // With a number measured in every row, reserve the actual label width
+    // over the full column. The estimated allowance for unread labels can
+    // otherwise take a final letter from the preceding word column.
+    for (column, view) in guides.iter_mut().take(occupied_columns).skip(1) {
+        if let Some(width) = layout::measured_gutter_width(*column, view, &anchors, writing) {
+            view["label_gutter_width"] = json!(width);
+        }
+    }
+    for (column, view) in &mut guides[occupied_columns..] {
+        // Here the second track consists of measured printed labels. Its
+        // actual left edge bounds the writing, including long word endings.
+        if let Some(edge) = view["label_left_intercept"].as_f64() {
+            view["label_gutter_width"] = json!(column.intercept - edge as f32);
+        }
+    }
     layout::extend_right_domains(&mut guides, photo, writing, all);
+    // An unused printed column still supplies the preceding column's right limit.
+    guides.truncate(occupied_columns);
     let unsupported = guides
         .iter()
         .any(|(_, v)| v["method"] == "estimated_word_starts");
@@ -1252,6 +1731,62 @@ pub(super) fn build(
                 "global_width_cuts":false,"global_exclusion":false
             })
         });
+        for &(source, q, frame, prefix, gap) in &all_proposals {
+            if read_sources.contains(&source) {
+                continue;
+            }
+            let mark = from_crop(prefix, frame, writing);
+            let start = from_crop(band(prefix.r), frame, writing).l;
+            let end = from_crop(band(prefix.r + gap), frame, writing).l;
+            let (left, rule, measured_gap) = if let Some(&(dot_end, word_start)) = dot_gaps.get(&source) {
+                let (start, end) = (start.max(dot_end), end.min(word_start));
+                if end <= start {
+                    continue;
+                }
+                ((start + end) / 2., "grid_local_dot_gap", [start, end])
+            } else {
+                if letter_prefixes.contains(&source) {
+                    continue;
+                }
+                let mut matches = columns.iter().filter_map(|column|
+                    adjacent_prefix_separator(column, &anchors, mark, start..end));
+                let Some(cut) = matches.next() else { continue; };
+                if matches.next().is_some() {
+                    continue;
+                }
+                // Other rows can propose a separator on an incomplete page.
+                // The current photograph must independently separate two ink
+                // colours there before we remove any part of this observation.
+                let crop = word_crop(photo, frame, &q, margin);
+                let ink = source_ink(photo, &q, frame, &crop);
+                let colour_gap = super::cuts::measured_ink_colour_gap(photo, frame, &ink)
+                    .map(|(l, r)| (from_crop(band(l as f32), frame, writing).l,
+                                   from_crop(band(r as f32), frame, writing).l));
+                let accepted = colour_gap.is_some_and(|(l, r)| l <= cut && cut <= r);
+                DecisionTrace::push(&mut grid.decisions, || json!({
+                    "rule":"grid_adjacent_label_colour", "source_observation":source,
+                    "predicted_cut":cut,"source_gap":[start,end],"colour_gap":colour_gap,
+                    "accepted":accepted
+                }));
+                if !accepted {
+                    continue;
+                }
+                (cut, "grid_adjacent_prefix_gap", [start, end])
+            };
+            let mut word = Bounds::of(&writing.project(&q));
+            word.l = left;
+            grid.limits.push(Limit {
+                left,
+                word,
+                label: None,
+            });
+            DecisionTrace::push(&mut grid.decisions, || {
+                json!({
+                    "rule":rule,"source_observation":source,
+                    "measured_gap":measured_gap,"boundary_x":left
+                })
+            });
+        }
         guides.clear();
         // A local numeric prefix and its actual source gap remain valid.
         // An unresolved global model cannot supply inferred cuts/envelopes.
@@ -1297,6 +1832,11 @@ pub(super) fn build(
             }
         }
     }
+    if has_unused_column && guides.len() == 1 {
+        if let Some(&first) = grid.row_centres[0].first() {
+            grid.occupied_list_top = Some((guides[0].0.top, first));
+        }
+    }
     grid.gutters = guides
         .iter()
         .map(|(b, v)| (*b, v["label_gutter_width"].as_f64().unwrap() as f32))
@@ -1307,10 +1847,39 @@ pub(super) fn build(
     // a failed literal read. It still needs a local source-mask gap, matching
     // label dimensions, a unique column, and contiguous observed word rows.
     for (source, q, f, p, gap) in all_proposals {
+        let b = from_crop(p, f, writing);
         if read_sources.contains(&source) {
+            // A prefix too uncertain to establish a column can still identify
+            // the ink split by its gutter once independent rows establish it.
+            // A digit mismatch never changes the ordinal. It only locates
+            // a numeral when its centre is already on the label side.
+            if let Some(&(number, digits)) = uncertain_numerals.get(&source) {
+                for (column, view) in &guides {
+                    let edge = column.left(b.y());
+                    if !(b.l < edge && edge < b.r) || view["row_fit"]["accepted"] != true {
+                        continue;
+                    }
+                    let ordinal = view["rows"].as_array().into_iter().flatten().find(|r|
+                        r["source_observations"].as_array().is_some_and(|ids|
+                            ids.iter().any(|i| i.as_u64() == Some(source as u64))))
+                        .and_then(|r| r["ordinal"].as_u64());
+                    let Some(n) = ordinal else { continue };
+                    if u64::from(number) != n
+                        && !(digits == 2 && n >= 10 && (b.l + b.r) * 0.5 < edge) {
+                        continue;
+                    }
+                    let left = from_crop(band(p.r + gap / 2.), f, writing).l;
+                    let mut word = Bounds::of(&writing.project(&q));
+                    word.l = left;
+                    grid.limits.push(Limit { left, word, label: None });
+                    DecisionTrace::push(&mut grid.decisions, || json!({
+                        "rule":"numeral_crossing_gutter","source_observation":source,
+                        "ordinal":n,"read_number":number,"boundary_x":left,"extra_ocr_calls":0}));
+                    break;
+                }
+            }
             continue;
         }
-        let b = from_crop(p, f, writing);
         let candidates: Vec<_> = columns
             .iter()
             .filter(|c| {
@@ -1356,11 +1925,64 @@ pub(super) fn build(
                 })
             })
             .collect();
-        let supported = candidates.len() == 1;
+        // A column fitted to single-digit labels predicts their right edges.
+        // A second digit moves that edge, but the numeral still starts at the
+        // same margin. Use the row's own terminal period and following gap
+        // when independently numbered rows corroborate that left margin.
+        let measured_margin = candidates.is_empty()
+            && dotted_prefixes.contains(&source)
+            && !letter_prefixes.contains(&source)
+            && guides.iter().enumerate().any(|(index, (column, view))| {
+                b.l < column.left(b.y()) && column.left(b.y()) < b.r
+                    && view["label_left_intercept"].is_number()
+                    && view["dot_reconciliation"]["measured_dot_edges"].as_array().is_none_or(Vec::is_empty)
+                    && view["row_fit"]["accepted"] == true
+                    && view["word_layout_members"].as_array().is_some_and(|ids|
+                        ids.iter().any(|id| id.as_u64() == Some(source as u64)))
+                    && grid.matches_numbered_margin(index, b, &anchors)
+            });
+        // A two-digit numeral can project beyond a separator fitted to
+        // periods on earlier rows. Keep the column fit, and use this row's
+        // own period and clear following gap for its word crop.
+        let protruding_period = dotted_prefixes.contains(&source)
+            && !letter_prefixes.contains(&source)
+            && gap >= 0.25 * b.h()
+            && guides.iter().enumerate().any(|(i, (column, view))| {
+                let edge = column.left(b.y());
+                let row = grid.row_centres[i].iter().position(|&y| (y - b.y()).abs() < b.h() * 0.5);
+                view["row_fit"]["accepted"] == true
+                    && view["method"] == "dot_track_boundary"
+                    && row.and_then(|r| view["rows"][r]["ordinal"].as_u64()).is_some_and(|n| n >= 10)
+                    && b.l + 0.4 * b.h() < edge
+                    && (0. ..0.75 * b.h()).contains(&(b.r - edge))
+            });
+        // Crossing from 9 to 10 widens the label. The column boundary
+        // fitted to single digits can run through the next two labels.
+        // Compare a fresh prefix with a read, dotted numeral of the same
+        // length in this column, using the original detector coordinates.
+        let same_number_field = !letter_prefixes.contains(&source)
+            && !spaced_prefixes.contains(&source)
+            && gap >= 0.25 * b.h()
+            && guides.iter().any(|(column, view)| {
+                let edge = column.left(b.y());
+                if view["row_fit"]["accepted"] != true || !(b.l..b.r).contains(&edge) {
+                    return false;
+                }
+                adjacent_number_field(view, source, b, &anchors)
+            });
+        let aligned_start = !spaced_prefixes.contains(&source)
+            && !letter_prefixes.contains(&source)
+            && gap > b.w()
+            && guides.iter().any(|(guide, view)| {
+                view["row_fit"]["accepted"] == true
+                    && (b.l..b.r).contains(&guide.left(b.y()))
+                    && measured_word_start(view, source, b, from_crop(band(p.r + gap), f, writing).l, &anchors, all, writing)
+            });
+        let supported = candidates.len() == 1 || measured_margin || protruding_period || same_number_field || aligned_start;
         DecisionTrace::push(&mut grid.decisions, || {
             json!({"rule":"grid_cross_row_prefix","status":"evaluated",
             "source_observation":source,"applied":supported,"matching_columns":candidates.len(),
-            "literal_read":false,"reason":if supported {"unique_indexed_column_and_local_gap"} else {"insufficient_or_competing_geometry"},
+            "literal_read":false,"reason":if aligned_start {"gap_before_aligned_word_starts"} else if same_number_field {"measured_adjacent_two_digit_field"} else if protruding_period {"two_digit_cell_and_local_period"} else if measured_margin {"numbered_left_margin_and_measured_period"} else if supported {"unique_indexed_column_and_local_gap"} else {"insufficient_or_competing_geometry"},
             "label_quad":writing.unproject(&b.quad()).0})
         });
         if supported {
@@ -1438,14 +2060,33 @@ pub(super) fn build(
         // A later row-compatible detection across a gap is evidence against a
         // terminal boundary, not an excuse to silently remove that detection.
         let bottom_supported = ns.contains(&hi) && !rows.keys().any(|n| *n > hi);
+        // All rows from the observed 1 through the observed 12 or 24
+        // contain distinct word bodies. One line after an empty row in
+        // that same column is outside the list. A later group can instead
+        // be another section of the phrase.
+        let isolated_after_complete_list = lo == 1
+            && matches!(hi, 12 | 24)
+            && ns.contains(&1)
+            && ns.contains(&hi)
+            && bounds
+                .iter()
+                .filter(|b| {
+                    b.t > e.b + 0.5 * step
+                        && b.w() > b.h()
+                        && b.r.min(e.r) - b.l.max(e.l) > 0.5 * b.w()
+                })
+                .count()
+                == 1;
         grid.envelopes.push(Envelope {
             bounds: e,
             step,
             top_supported: lo == 1,
             bottom_supported,
             terminal_label: ns.contains(&hi),
+            isolated_after_complete_list,
         });
     }
+    grid.measure_numbered_ink(photo, ordinary, &display_anchors, writing);
     drop(_fit_time);
     DecisionTrace::push(&mut grid.decisions, || {
         json!({"rule":"label_grid","status":"evaluated",
@@ -1479,7 +2120,8 @@ pub(super) fn build(
                 "rule":"supported_next_column_local_gap"})).collect::<Vec<_>>(),
             "envelopes":grid.envelopes.iter().map(|e|json!({"quad":writing.unproject(&e.bounds.quad()).0,
             "row_step":e.step,"top_supported":e.top_supported,"bottom_supported":e.bottom_supported,
-            "terminal_label":e.terminal_label,"below_boundary_requires_prose_or_wide_line":true})).collect::<Vec<_>>()
+            "terminal_label":e.terminal_label,"isolated_after_complete_list":e.isolated_after_complete_list,
+            "below_boundary_requires_prose_or_wide_line":!e.isolated_after_complete_list})).collect::<Vec<_>>()
         })
     });
     Ok(grid)
@@ -1487,3 +2129,17 @@ pub(super) fn build(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+
+    #[test]
+    fn clipping_a_corner_cannot_enclose_the_row_below_a_sloping_word() {
+        let word = Quad([(3., 0.), (9., 3.), (10., 4.), (0., 8.)]);
+        let clipped = clip_to_strip(&word, 0.1, 10.);
+        assert!(clipped.0.iter().all(|p| p.0 >= 0.1));
+        assert!(crate::split::inside(&clipped.0, 4., 3.));
+        assert!(!crate::split::inside(&clipped.0, 9., 7.));
+    }
+}

@@ -8,13 +8,279 @@ use serde_json::json;
 /// A multi-character head additionally needs a separated low dot delimiting
 /// the whole prefix; a gap between its digits is not a word boundary.
 /// The actual readers still see the original pixels, including their margins.
-pub(super) fn dotted_offset(
+#[cfg(test)]
+fn dotted_offset(
     crop: &GrayImage,
     content: crate::split::Frame,
     whole: &str,
     trace: &mut Option<DecisionTrace>,
 ) -> Option<u32> {
-    let mut ink = binarise(crop);
+    dotted_gap(crop, content, whole, binarise(crop), trace)
+}
+
+pub(super) fn measured_prefix_offset(
+    photo: &RgbImage,
+    crop: &GrayImage,
+    quad: &Quad,
+    frame: crate::split::Frame,
+    content: crate::split::Frame,
+    whole: &str,
+    trace: &mut Option<DecisionTrace>,
+) -> Option<u32> {
+    let ink = binarise(crop);
+    let gap = colour_gap(photo, frame, whole, &ink);
+    let previous = dotted_gap(crop, content, whole, ink, trace)
+        .or_else(|| printed_prefix_offset(photo, crop, frame, whole));
+    DecisionTrace::push(
+        trace,
+        || json!({"rule":"prefix_ink_transition", "colour_gap":gap, "ordinary_cut":previous}),
+    );
+    let ordinary = match gap {
+        Some((left, right)) if previous.is_none_or(|x| x < left || x > right) => {
+            Some((left + right) / 2)
+        }
+        _ => previous,
+    };
+    ordinary.or_else(|| {
+        let prefix = crate::numbering::dotted::prefix(whole)?;
+        if !matches!(prefix.label(), Label::Exact(_)) || prefix.remainder.is_empty() {
+            return None;
+        }
+        // A cast shadow can connect the numeral, its period, and bare paper
+        // in the global mask. Use the same shadow correction as crop fitting.
+        let (ink, level) = grid::source_ink_with_level(photo, quad, frame, crop);
+        if level.is_some() {
+            return None;
+        }
+        let cut = colour_gap(photo, frame, whole, &ink)
+            .map(|(l, r)| (l + r) / 2)
+            .or_else(|| dotted_gap(crop, content, whole, ink.clone(), trace))?;
+        let adjusted = skip_exposed_rule(photo, frame, &ink, cut).unwrap_or(cut);
+        DecisionTrace::push(
+            trace,
+            || json!({"rule":"shadowed_prefix_gap", "cut_x":adjusted, "preliminary":cut}),
+        );
+        Some(adjusted)
+    })
+}
+
+/// After the numeral, the first dark column can be the beginning of a printed
+/// field. Only pass it when a thin straight line continues through the word
+/// and into the photograph beyond the crop. Stop before any other ink.
+fn skip_exposed_rule(
+    photo: &RgbImage,
+    frame: crate::split::Frame,
+    ink: &[Vec<bool>],
+    cut: u32,
+) -> Option<u32> {
+    let h = ink.len();
+    let w = ink.first()?.len();
+    let start = (cut as usize..w).find(|&x| ink.iter().any(|row| row[x]))?;
+    if w - start < h || h < 8 {
+        return None;
+    }
+    let top = ink.iter().position(|r| r[start])?;
+    let bottom = ink.iter().rposition(|r| r[start])?;
+    if bottom - top + 1 > h.div_ceil(16) {
+        return None;
+    }
+    let center = (top + bottom) as f32 / 2.;
+    let radius = ((bottom - top) / 2 + 2) as isize;
+    let sample = |x: usize, y: isize| {
+        let (dx, dy) = turn(
+            x as f32 + 0.5 - w as f32 / 2.,
+            y as f32 + 0.5 - h as f32 / 2.,
+            frame.angle,
+        );
+        let (x, y) = (frame.cx + dx, frame.cy + dy);
+        if x < 0. || y < 0. {
+            return None;
+        }
+        let p = photo.get_pixel_checked(x as u32, y as u32)?.0;
+        Some((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3)
+    };
+    // Find the distal end on the real page. A rule must stay darker than
+    // both its local paper flanks for half a letter height outside the box.
+    let distal = w + h / 2;
+    let mut first_supported = None;
+    for end in 0..h {
+        let slope = (end as f32 - center) / (distal - start) as f32;
+        if slope.abs() > 0.15 {
+            continue;
+        }
+        let line = |x: usize| (center + slope * (x - start) as f32).round() as isize;
+        let exposed = (w..=distal).all(|x| {
+            let y = line(x);
+            let Some(above) = sample(x, y - radius - 1) else {
+                return false;
+            };
+            let Some(below) = sample(x, y + radius + 1) else {
+                return false;
+            };
+            (y - radius..=y + radius)
+                .filter_map(|v| sample(x, v))
+                .min()
+                .is_some_and(|dark| dark + 16 < above.min(below))
+        });
+        if !exposed {
+            continue;
+        }
+        let mut first_letter = None;
+        let mut clear = 0;
+        let continuous = (start..w).all(|x| {
+            let y = line(x);
+            let lo = (y - radius).clamp(0, h as isize) as usize;
+            let hi = (y + radius + 1).clamp(0, h as isize) as usize;
+            if !ink[lo..hi].iter().any(|r| r[x]) {
+                return false;
+            }
+            let outside = (0..lo).chain(hi..h).any(|v| ink[v][x]);
+            if outside && first_letter.is_none() {
+                // A handwritten entry stroke joined to the line has ambiguous
+                // ownership. Keep it in the crop.
+                if (lo > 0 && ink[lo - 1][x]) || (hi < h && ink[hi][x]) {
+                    return false;
+                }
+                first_letter = Some(x);
+            }
+            if !outside {
+                clear += 1;
+            }
+            true
+        });
+        if continuous && clear >= h / 2 {
+            if let Some(x) = first_letter.filter(|&x| x >= start + h / 8) {
+                first_supported = Some(first_supported.map_or(x, |prior: usize| prior.min(x)));
+            }
+        }
+    }
+    // Preserve the earliest pen column allowed by any supported slope.
+    first_supported.map(|x| x.saturating_sub(1) as u32)
+}
+
+/// A differently printed label and a handwritten word can touch the same
+/// baseline. Compare their ink in the middle of the characters, then require
+/// a single transition and a clear gap. Token and suffix OCR verify the cut.
+fn colour_gap(
+    photo: &RgbImage,
+    frame: crate::split::Frame,
+    whole: &str,
+    ink: &[Vec<bool>],
+) -> Option<(u32, u32)> {
+    let Label::Exact(_) = crate::numbering::dotted::prefix(whole)?.label() else {
+        return None;
+    };
+    measured_ink_colour_gap(photo, frame, ink)
+}
+
+pub(super) fn measured_ink_colour_gap(
+    photo: &RgbImage,
+    frame: crate::split::Frame,
+    ink: &[Vec<bool>],
+) -> Option<(u32, u32)> {
+    let h = ink.len();
+    let w = ink.first()?.len();
+    if h < 8 || w < h * 2 {
+        return None;
+    }
+    let mut columns = Vec::new();
+    for x in 0..w {
+        let mut colours: [Vec<i16>; 2] = Default::default();
+        for y in h / 4..h - h / 4 {
+            if !ink[y][x] {
+                continue;
+            }
+            let (dx, dy) = turn(
+                x as f32 + 0.5 - w as f32 / 2.,
+                y as f32 + 0.5 - h as f32 / 2.,
+                frame.angle,
+            );
+            let (px, py) = (
+                (frame.cx + dx).floor() as i32,
+                (frame.cy + dy).floor() as i32,
+            );
+            if px < 0 || py < 0 {
+                continue;
+            }
+            let [r, g, b] = photo
+                .get_pixel_checked(px as u32, py as u32)?
+                .0
+                .map(i16::from);
+            colours[0].push(r - g);
+            colours[1].push(b - g);
+        }
+        if colours[0].len() < 3 {
+            continue;
+        }
+        columns.push((
+            x,
+            colours.map(|mut c| {
+                let m = c.len() / 2;
+                *c.select_nth_unstable(m).1
+            }),
+        ));
+    }
+    let first = columns.first()?.0;
+    let mut best = None;
+    for axis in 0..2 {
+        let levels = |start, end| {
+            let mut v: Vec<_> = columns
+                .iter()
+                .filter(|(x, _)| (start..end).contains(x))
+                .map(|(_, c)| c[axis])
+                .collect();
+            v.sort_unstable();
+            (v.len() >= 3).then(|| (v[v.len() / 4], v[v.len() / 2], v[3 * v.len() / 4]))
+        };
+        let (lo, label, hi) = levels(first, first + h / 3)?;
+        let (low, pen, high) = levels(w / 2, w)?;
+        let separation = (label - pen).abs();
+        if separation <= 3 * (hi - lo).max(high - low).max(8) {
+            continue;
+        }
+        let is_label = |v: i16| (v - label).abs() < (v - pen).abs();
+        // Rank the actual paper gaps by the number of columns attributed to
+        // the wrong ink on either side. A single blended edge pixel is common
+        // on a photographed numeral and cannot establish the start of a word.
+        let mut remaining_labels = columns.iter().filter(|(_, c)| is_label(c[axis])).count();
+        let mut leading_pen = 0;
+        for (i, pair) in columns.windows(2).enumerate() {
+            if is_label(pair[0].1[axis]) {
+                remaining_labels -= 1;
+            } else {
+                leading_pen += 1;
+            }
+            let left = pair[0].0 + 1;
+            let right = pair[1].0;
+            if right as f32 >= crate::numbering::LABEL_ASPECT_LIMIT * frame.h {
+                break;
+            }
+            let seen = i + 1;
+            if right - left <= (TRIM.gap * h as f32) as usize
+                || 4 * leading_pen > seen
+                || 4 * remaining_labels > columns.len() - seen
+            {
+                continue;
+            }
+            let rank = (
+                leading_pen + remaining_labels,
+                std::cmp::Reverse(separation),
+            );
+            if best.is_none_or(|(previous, _)| rank < previous) {
+                best = Some((rank, (left as u32, right as u32)));
+            }
+        }
+    }
+    best.map(|(_, g)| g)
+}
+
+fn dotted_gap(
+    crop: &GrayImage,
+    content: crate::split::Frame,
+    whole: &str,
+    mut ink: Vec<Vec<bool>>,
+    trace: &mut Option<DecisionTrace>,
+) -> Option<u32> {
     for (y, row) in ink.iter_mut().enumerate() {
         for (x, value) in row.iter_mut().enumerate() {
             if (x as f32 + 0.5 - crop.width() as f32 / 2.).abs() > content.w / 2.
@@ -47,13 +313,18 @@ pub(super) fn dotted_offset(
         .find(|(_, span)| !small(span));
     let initial_candidate = word_span.map(|(_, &(x, _))| x as u32);
     let mut candidate = initial_candidate;
-    let multi_character_head =
-        crate::numbering::dotted::prefix(whole).is_some_and(|p| p.head.chars().count() > 1);
+    let head = crate::numbering::dotted::prefix(whole).map(|p| p.head);
+    let multi_character_head = head.is_some_and(|s| s.chars().count() > 1);
     let content_left = (crop.width() as f32 - content.w) / 2.;
     // TRIM may join a digit to its dot, hiding the label terminator inside a
     // span. Inspect every non-overlapping component gap before applying its
     // median-gap grouping; zero here means no grouping, not a tuned threshold.
-    let components = if multi_character_head {
+    let outside_extent = candidate.is_some_and(|x| {
+        x as f32 - content_left >= crate::numbering::LABEL_ASPECT_LIMIT * content.h
+    });
+    let inspect_single =
+        outside_extent && head.is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit());
+    let components = if multi_character_head || inspect_single {
         split_columns(
             &ink,
             Split {
@@ -70,9 +341,22 @@ pub(super) fn dotted_offset(
             return false;
         }
         let (x0, x1) = **span;
-        if x1 as f32 - content_left >= crate::numbering::LABEL_ASPECT_LIMIT * content.h
-            || (x0 - components[i - 1].1) as f32 <= TRIM.gap * content.h
-        {
+        if x1 as f32 - content_left >= crate::numbering::LABEL_ASPECT_LIMIT * content.h {
+            return false;
+        }
+        // Typeset punctuation can sit closer to the last digit than the
+        // grouping threshold. When both numeral strokes are accounted for,
+        // measure the separation from the word on the other side of the dot.
+        let isolated_before = (x0 - components[i - 1].1) as f32 > TRIM.gap * content.h;
+        let digits_then_gap = head.is_some_and(|s| {
+            s.len() == *i
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && components[..*i].iter().all(|span| !small(span))
+                && components.get(i + 1).is_some_and(|next| {
+                    next.0 - x1 > x1 - x0 && (next.0 - x1) as f32 > TRIM.gap * content.h
+                })
+        });
+        if !isolated_before && !digits_then_gap {
             return false;
         }
         let rows: Vec<_> = ink
@@ -102,6 +386,41 @@ pub(super) fn dotted_offset(
             }
         });
     }
+    // Widely spaced lowercase letters can individually be the size of
+    // punctuation. A low period immediately after a single numeral and
+    // a wider blank interval beyond it identify the start of that word.
+    if inspect_single {
+        if let Some((1, &(_, dot_end))) = delimiter {
+            if let Some(&(start, _)) = components.get(2) {
+                if start - dot_end > components[1].0 - components[0].1
+                    && candidate.is_some_and(|x| x as usize > start)
+                {
+                    candidate = Some(start as u32);
+                }
+            }
+        }
+    }
+    // With exactly one gap the median equals that gap. The ordinary
+    // grouping therefore joins even a clearly separated numeral and a
+    // connected cursive word. For a known one-digit prefix, propose that
+    // gap to the existing token and suffix readers for corroboration.
+    let mut sole_gap = false;
+    if candidate.is_none() && spans.len() == 1
+        && crate::numbering::dotted::prefix(whole).is_some_and(|p| {
+            p.head.len() == 1 && p.head.as_bytes()[0].is_ascii_digit()
+                && Word::from_bip39(p.remainder.trim()).is_some()
+        })
+    {
+        let raw = split_columns(&ink, Split { factor: 0., gap: 0., ..TRIM });
+        if let [label, word] = raw.as_slice()
+            && !small(label) && !small(word)
+            && word.1 - word.0 > label.1 - label.0
+            && (word.0 - label.1) as f32 > TRIM.gap * content.h
+        {
+            candidate = Some(word.0.saturating_sub(1) as u32);
+            sole_gap = true;
+        }
+    }
     let cut = candidate.filter(|&x| {
         let width = x as f32 - content_left;
         width > 0.
@@ -122,13 +441,177 @@ pub(super) fn dotted_offset(
             "small_mark_ratio":crate::split::SMALL_INK_RATIO,
             "label_aspect_limit":crate::numbering::LABEL_ASPECT_LIMIT,
             "candidate_cut_x":candidate, "cut_x":cut,
-            "reason":if cut.is_some() && multi_character_head {"after_multi_character_label_delimiter"}
+            "reason":if cut.is_some() && sole_gap {"sole_gap_before_connected_word"}
+                else if cut.is_some() && multi_character_head {"after_multi_character_label_delimiter"}
                 else if cut.is_some() {"after_label_and_detached_marks"}
                 else if initial_candidate.is_some() && multi_character_head && delimiter.is_none() {"unresolved_multi_character_label"}
                 else if candidate.is_some() {"outside_label_extent"} else {"no_word_span"},
         })
     });
     cut
+}
+
+/// A tightly set printed number can have too little whitespace for the
+/// ordinary gap estimate. Compare the actual colour of both digits and the
+/// period with the word, then let the usual token and suffix readers verify
+/// the proposed cut. All coordinates refer to the original recognition crop.
+pub(super) fn printed_prefix_offset(
+    photo: &RgbImage,
+    crop: &GrayImage,
+    frame: crate::split::Frame,
+    whole: &str,
+) -> Option<u32> {
+    let prefix = crate::numbering::dotted::prefix(whole)?;
+    if prefix.head.len() != 2 || !prefix.head.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut ink = binarise(crop);
+    strip_rules(&mut ink);
+    let spans = split_columns(
+        &ink,
+        Split {
+            factor: 0.,
+            gap: 0.,
+            ..TRIM
+        },
+    );
+    let [a, b, dot, word, ..] = spans.as_slice() else {
+        return None;
+    };
+    if word.0 <= dot.1
+        || word.1 - word.0 < dot.1 - dot.0
+        || word.0 as f32 >= crate::numbering::LABEL_ASPECT_LIMIT * frame.h
+    {
+        return None;
+    }
+    let stats = |&(start, end): &(usize, usize)| -> Option<(usize, usize, [i16; 2])> {
+        let mut channels: [Vec<i16>; 2] = Default::default();
+        let mut top = ink.len();
+        let mut bottom = 0;
+        for (y, row) in ink.iter().enumerate() {
+            for x in start..end {
+                if !row[x] {
+                    continue;
+                }
+                let (dx, dy) = turn(
+                    x as f32 + 0.5 - crop.width() as f32 / 2.,
+                    y as f32 + 0.5 - crop.height() as f32 / 2.,
+                    frame.angle,
+                );
+                let (px, py) = (
+                    (frame.cx + dx).floor() as i32,
+                    (frame.cy + dy).floor() as i32,
+                );
+                if px < 0 || py < 0 {
+                    continue;
+                }
+                let [r, g, b] = photo
+                    .get_pixel_checked(px as u32, py as u32)?
+                    .0
+                    .map(i16::from);
+                top = top.min(y);
+                bottom = bottom.max(y + 1);
+                channels[0].push(r - g);
+                channels[1].push(b - g);
+            }
+        }
+        if channels[0].len() < 3 {
+            return None;
+        }
+        Some((
+            top,
+            bottom,
+            channels.map(|mut vs| {
+                let n = vs.len() / 2;
+                *vs.select_nth_unstable(n).1
+            }),
+        ))
+    };
+    let (ta, ba, ca) = stats(a)?;
+    let (tb, bb, cb) = stats(b)?;
+    let (td, bd, cd) = stats(dot)?;
+    let (_, _, cw) = stats(word)?;
+    let height = (ba - ta).min(bb - tb);
+    if height < 4
+        || ba.abs_diff(bb) > height / 3
+        || ta.abs_diff(tb) > height / 3
+        || td < ta.max(tb) + height / 2
+        || (bd - td).max(dot.1 - dot.0) > height / 3
+    {
+        return None;
+    }
+    let distance = |a: [i16; 2], b: [i16; 2]| (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
+    let spread = distance(ca, cb).max(distance(ca, cd)).max(distance(cb, cd));
+    let separation = [ca, cb, cd].into_iter().map(|v| distance(v, cw)).min()?;
+    // When the pen and print have the same colour, use the baseline of the
+    // two digits. A long handwritten descender can put their period in the
+    // upper half of the overall crop. Compare paper gaps to other paper
+    // gaps within this numeral. Use the period radius as the clearance
+    // for deciding whether the gap after the period is distinctly wider.
+    let word_gap = word.0 - dot.1;
+    let label_gap = (b.0 - a.1).max(dot.0 - b.1);
+    let period_radius = (dot.1 - dot.0).div_ceil(2);
+    let isolated_label = word_gap >= label_gap + period_radius
+        && word_gap > dot.1 - dot.0
+        && bd.abs_diff(ba.min(bb)) <= height / 3
+        && Word::from_bip39(prefix.remainder).is_some();
+    (separation > 3 * spread.max(8) || isolated_label).then_some(word.0 as u32)
+}
+
+/// A verified token owns the ink at the start of the original crop. Place
+/// the boundary in the measured gap so recovery can include the word's
+/// anti-aliased first stroke, even where it leans toward the label.
+pub(super) fn keep_prefix_out(
+    proposed: Quad,
+    accepted: Quad,
+    writing: WritingFrame,
+    original: &OriginalRead,
+) -> Quad {
+    let frame = writing.frame_of(&original.quad);
+    let along = |(x, y)| turn(x - frame.cx, y - frame.cy, -frame.angle).0;
+    let start = accepted
+        .0
+        .map(along)
+        .into_iter()
+        .fold(f32::INFINITY, f32::min);
+    if proposed.0.iter().all(|&p| along(p) >= start) {
+        return proposed;
+    }
+    let half = original.crop.width() as f32 / 2.;
+    let cut = (half + start).round() as usize;
+    if cut == 0 || cut >= original.crop.width() as usize {
+        return proposed;
+    }
+    let mut ink = binarise(&original.crop);
+    strip_rules(&mut ink);
+    let Some(last_label_pixel) = (0..cut).rev().find(|&x| ink.iter().any(|row| row[x])) else {
+        return proposed;
+    };
+    let label_end = last_label_pixel + 1;
+    let limit = (label_end + cut) as f32 / 2. - half;
+    let xs = proposed.0.map(along);
+    if xs.iter().all(|&x| x >= limit - 0.001) {
+        return proposed;
+    }
+    let mut bounded = proposed;
+    for i in 0..4 {
+        if xs[i] >= limit {
+            continue;
+        }
+        // Move the outside corner along the edge towards the surviving
+        // word. Retain the other corners and the inclination of that edge.
+        let j = [(i + 1) % 4, (i + 3) % 4]
+            .into_iter()
+            .max_by(|&a, &b| xs[a].total_cmp(&xs[b]))
+            .unwrap();
+        if xs[j] <= limit {
+            return accepted;
+        }
+        let t = (limit - xs[i]) / (xs[j] - xs[i]);
+        let (a, b) = (proposed.0[i], proposed.0[j]);
+        bounded.0[i] = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+    }
+    bounded
 }
 
 fn skipped(p: &mut Prepared, reason: &str) {
@@ -155,18 +638,19 @@ fn confidence_accepts(p: &mut Prepared, after: &Past) -> bool {
 /// Exact words already present in the whole or cleaned remainder must survive.
 fn dotted_accepts(p: &mut Prepared, whole: &str, after: &Past) -> bool {
     let literal = after.read.text.trim();
-    let suffix = literal
-        .strip_prefix('.')
-        .map(str::trim_start)
-        .unwrap_or(literal);
+    let suffix = literal.trim_matches(|c: char| c == '.' || c.is_whitespace());
     let usable = !suffix.is_empty()
         && after.read.confidence.is_finite()
         && (0. ..=1.).contains(&after.read.confidence);
     let word = usable.then(|| Word::from_bip39(suffix)).flatten();
     let normalized = normalise(whole);
     let original_word = Word::from_bip39(&normalized);
-    let remainder_word =
-        crate::numbering::dotted::prefix(whole).and_then(|p| Word::from_bip39(p.remainder.trim()));
+    let remainder_word = crate::numbering::dotted::prefix(whole).and_then(|p| {
+        Word::from_bip39(
+            p.remainder
+                .trim_matches(|c: char| c == '.' || c.is_whitespace()),
+        )
+    });
     let preserved = [original_word, remainder_word]
         .into_iter()
         .flatten()
@@ -200,6 +684,114 @@ fn dotted_accepts(p: &mut Prepared, whole: &str, after: &Past) -> bool {
     }
 }
 
+/// OCR at the very first ink column can lose the initial letter. A second
+/// cut inside the measured paper gap keeps the label outside both crops.
+fn inside_prefix_gap(crop: &GrayImage, cut: u32) -> Option<u32> {
+    if cut >= crop.width() {
+        return None;
+    }
+    let mut ink = binarise(crop);
+    strip_rules(&mut ink);
+    let label_end = 1
+        + (0..cut as usize)
+            .rev()
+            .find(|&x| ink.iter().any(|row| row[x]))?;
+    let gap = cut.checked_sub(label_end as u32)?;
+    (gap as f32 > TRIM.gap * crop.height() as f32).then_some(label_end as u32 + gap / 2)
+}
+
+/// A held ordinal and a separate reading of the ink on the left can
+/// establish its role even if a digit and period touch, or the word-only
+/// OCR makes a different guess. Split only at a dominant empty interval.
+fn held_label_gap(crop: &GrayImage, check_ruling: bool) -> Option<((u32, u32), Option<u32>)> {
+    let mut ink = binarise(crop);
+    strip_rules(&mut ink);
+    let ordinary = dominant_label_gap(&ink);
+    if !check_ruling {
+        return ordinary.map(|gap| (gap, None));
+    }
+    // A pale printed baseline can interrupt a real paper gap. Estimate
+    // pen intensity from the foreground alone. Use the larger gap only
+    // when its middle is clear except for a thin band of the original ink.
+    let samples: Vec<_> = crop
+        .pixels()
+        .zip(ink.iter().flatten())
+        .filter_map(|(p, &set)| set.then_some(p.0[0]))
+        .collect();
+    if samples.is_empty() {
+        return ordinary.map(|gap| (gap, None));
+    }
+    let histogram = GrayImage::from_raw(samples.len() as u32, 1, samples).unwrap();
+    let pen = imageproc::contrast::otsu_level(&histogram);
+    let mut dark = ink.clone();
+    for (set, pixel) in dark.iter_mut().flatten().zip(crop.pixels()) {
+        *set &= pixel.0[0] <= pen;
+    }
+    dominant_label_gap(&dark)
+        .and_then(|(l, r)| {
+            let width = r - l;
+            if ordinary.is_some_and(|(a, b)| width <= b - a) {
+                return None;
+            }
+            let middle = (l + width / 4) as usize..(r - width / 4) as usize;
+            let mut rows = ink
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row[middle.clone()].iter().any(|&v| v))
+                .map(|(y, _)| y);
+            let band = rows
+                .next()
+                .map(|first| first..=rows.last().unwrap_or(first));
+            if band
+                .as_ref()
+                .is_some_and(|ys| ys.end() - ys.start() + 1 > (crop.height() as usize).div_ceil(16))
+            {
+                return None;
+            }
+            // The midpoint is a good place to read the isolated numeral.
+            // On the word side a long piece of ruling can anchor the final
+            // trim there. Follow only the measured paper/line band and stop
+            // one source pixel before the first evidence of handwriting.
+            let mid = l + width / 2;
+            let start = (mid..r)
+                .find(|&x| {
+                    ink.iter().enumerate().any(|(y, row)| {
+                        row[x as usize] && !band.as_ref().is_some_and(|ys| ys.contains(&y))
+                    })
+                })
+                .unwrap_or(r);
+            Some(((l, r), Some(start.saturating_sub(1).max(mid))))
+        })
+        .or_else(|| ordinary.map(|gap| (gap, None)))
+}
+
+fn dominant_label_gap(ink: &[Vec<bool>]) -> Option<(u32, u32)> {
+    let spans = split_columns(
+        ink,
+        Split {
+            factor: 0.,
+            gap: 0.,
+            ..TRIM
+        },
+    );
+    let &(first, _) = spans.first()?;
+    let &(_, end) = spans.last()?;
+    let height = ink.len() as f32;
+    let mut gaps = spans
+        .windows(2)
+        .map(|pair| (pair[0].1, pair[1].0))
+        .collect::<Vec<_>>();
+    gaps.sort_unstable_by_key(|(a, b)| b - a);
+    let (left, right) = gaps.pop()?;
+    let gap = right - left;
+    let runner_up = gaps.last().map_or(0, |(a, b)| b - a);
+    (gap > runner_up * 2
+        && gap as f32 > TRIM.gap * height
+        && (left - first) as f32 <= crate::numbering::LABEL_ASPECT_LIMIT * height
+        && end - right > left - first)
+        .then_some((left as u32, right as u32))
+}
+
 /// `read_past` owns the same crop/classifier/OCR work as before. The closure is
 /// also the fake-reader seam: tracing must never invoke it to fill a history gap.
 #[allow(clippy::too_many_arguments)]
@@ -212,6 +804,7 @@ pub(super) fn apply(
     evidence: Option<Evidence>,
     can_read: bool,
     margin: f32,
+    mut read_prefix: impl FnMut(&GrayImage) -> Result<LineRead, String>,
     mut read_past: impl FnMut(&mut Prepared, u32) -> Result<Past, String>,
 ) -> Result<(bool, bool), String> {
     let (mut narrowed_box, mut trim_stray) = (false, false);
@@ -239,19 +832,48 @@ pub(super) fn apply(
     if label_box {
         skipped(p, "standalone_label");
     } else if dotted {
-        // A whole prefix alone does not authorize a geometric cut.
+        let token = p.token.as_ref().map(|t| t.text.trim());
+        // A known ordinal can be read with punctuation from the paper ruling.
+        // Require the number in the whole crop and an exact vocabulary suffix.
+        let exact_numbered_word = held
+            && crate::numbering::dotted::prefix(&read.text).is_some_and(|prefix| {
+                Some(prefix.label()) == number.filter(|n| (1..=24).contains(n)).map(Label::Exact)
+                    && Word::from_bip39(
+                        prefix
+                            .remainder
+                            .trim_matches(|c: char| c == '.' || c.is_whitespace()),
+                    )
+                    .is_some()
+            });
+        let sequence_agrees = exact_numbered_word
+            && token.is_some_and(|t| {
+                (!t.is_empty() && t.bytes().all(|c| c == b'.'))
+                    || crate::numbering::dotted::prefix(t).is_some_and(|prefix| {
+                        number.is_some()
+                            && prefix.head.parse::<u32>().ok() == number
+                            && prefix.remainder.bytes().all(|c| c.is_ascii_punctuation())
+                    })
+            });
         let corroborated = p
             .cut
-            .map(|_| evidence::dotted_cut(&read.text, p.token.as_ref().map(|t| t.text.as_str())));
+            .map(|_| evidence::dotted_cut(&read.text, token) || sequence_agrees);
         DecisionTrace::push(&mut p.decisions, || {
             json!({"rule":"dotted_cut_corroboration",
             "status":if corroborated.is_some() {"evaluated"} else {"skipped"},
-            "reason":if p.cut.is_none() {Some("no_gap")} else {None}, "accepted":corroborated})
+            "reason":if p.cut.is_none() {Some("no_gap")} else {None},
+            "held_number_matches_period_token":sequence_agrees,"accepted":corroborated})
         });
         if let Some(cut) = p.cut.filter(|_| corroborated == Some(true)) {
             let after = read_past(p, cut)?;
-            if dotted_accepts(p, &read.text, &after) {
-                owned.original = Some(p.adopt(cut, after, margin));
+            let mut accepted = dotted_accepts(p, &read.text, &after).then_some((cut, after));
+            if accepted.is_none() && exact_numbered_word {
+                if let Some(mid) = inside_prefix_gap(&p.crop, cut) {
+                    let retry = read_past(p, mid)?;
+                    accepted = dotted_accepts(p, &read.text, &retry).then_some((mid, retry));
+                }
+            }
+            if let Some((offset, after)) = accepted {
+                owned.original = Some(p.adopt(offset, after, margin));
                 narrowed_box = true;
             }
         } else {
@@ -263,6 +885,76 @@ pub(super) fn apply(
                     "token_does_not_corroborate_dot"
                 },
             );
+        }
+        let unknown_ordinal_word = |prefix: &crate::numbering::dotted::Prefix<'_>| {
+            number.is_none()
+                && Word::from_bip39(prefix.remainder.trim()).is_some()
+                && Word::from_bip39(&normalise(&read.text)).is_none()
+        };
+        if !narrowed_box
+            && held
+            && let Some(prefix) = crate::numbering::dotted::prefix(&read.text)
+            && !prefix.head.is_empty()
+            && prefix.remainder.chars().any(char::is_alphabetic)
+            && (unknown_ordinal_word(&prefix)
+                || (number.is_some()
+                    && (Some(prefix.label()) == number.map(Label::Exact)
+                        || (prefix.label() == Label::Shaped
+                            && prefix.head.chars().all(|c| {
+                                c.is_ascii_digit() || crate::numbering::SHAPED.contains(c)
+                            })
+                            && Word::from_bip39(&normalise(&read.text)).is_none()))))
+            && let Some(((left, right), word_edge)) = held_label_gap(
+                &p.crop,
+                exact_numbered_word || unknown_ordinal_word(&prefix),
+            )
+        {
+            let mid = left + (right - left) / 2;
+            let ruled = word_edge.is_some();
+            let token = match (&p.token, p.cut) {
+                (Some(t), Some(cut)) if (left..=right).contains(&cut) => t.clone(),
+                _ => read_prefix(
+                    &image::imageops::crop_imm(&p.crop, 0, 0, mid, p.crop.height()).to_image(),
+                )?,
+            };
+            let literal = token.text.trim();
+            let repeated_head = crate::numbering::dotted::prefix(literal).is_some_and(|isolated| {
+                isolated.head.eq_ignore_ascii_case(prefix.head)
+                    && isolated.remainder.bytes().all(|b| b.is_ascii_punctuation())
+            });
+            let agrees = number.is_some()
+                && (label_of(literal) == number.map(Label::Exact) || repeated_head);
+            // Determine crop ownership separately from ordinal assignment.
+            // With no trusted row number, require independent readings of
+            // both sides of the measured gap: a numeral and the same word.
+            let isolated_number = matches!(label_of(literal), Some(Label::Exact(1..=24)));
+            let check_word = (literal.is_empty() && exact_numbered_word)
+                || (unknown_ordinal_word(&prefix) && isolated_number)
+                || (ruled && agrees);
+            let mut accepted = false;
+            if agrees || check_word {
+                let cut = word_edge.unwrap_or(mid);
+                for offset in [Some(cut), (cut != mid).then_some(mid)]
+                    .into_iter()
+                    .flatten()
+                {
+                    let after = read_past(p, offset)?;
+                    accepted = (agrees && !ruled)
+                        || prefix
+                            .remainder
+                            .trim()
+                            .eq_ignore_ascii_case(after.read.text.trim());
+                    if accepted {
+                        owned.original = Some(p.adopt(offset, after, margin));
+                        narrowed_box = true;
+                        break;
+                    }
+                }
+            }
+            DecisionTrace::push(&mut p.decisions, || {
+                json!({"rule":"held_label_in_clear_gap",
+                "ordinal":number,"gap":[left,right],"across_ruling":ruled,"measured_word_edge":word_edge,"left_literal":literal,"check_exact_suffix":check_word,"accepted":accepted})
+            });
         }
         owned.matching = evidence::dotted_matching_traced(
             &read.text,
@@ -335,6 +1027,48 @@ pub(super) fn apply(
                 "no_leading_number"
             },
         );
+    }
+    // A small label can disappear in the whole-line read, or leave only
+    // its period. Read the compact mark at its own scale and require the
+    // word beyond its measured gap to reproduce the entire literal word.
+    let literal = read.text.trim();
+    let suffix = if held && number.is_some() {
+        literal.strip_prefix('.').unwrap_or(literal).trim()
+    } else {
+        literal
+    };
+    if !narrowed_box && !label_box && !trim_stray
+        && (suffix != literal || p.token.as_ref().is_some_and(|t| t.text.trim().is_empty()))
+        && Word::from_bip39(suffix).is_some()
+        && let Some(mark) = p.cut.and_then(|cut| grid::numeral_and_period(&p.crop, cut))
+    {
+        let token = read_prefix(&mark.token)?;
+        // If both reads saw only the period, check the separate tall glyph
+        // against the known row number before discarding any ink.
+        let digit = if suffix != literal && token.text.trim() == "." {
+            let glyph = image::imageops::crop_imm(
+                &mark.token, 0, 0, mark.digit_crop_width, mark.token.height(),
+            );
+            Some(read_prefix(&glyph.to_image())?)
+        } else {
+            None
+        };
+        let ordinal = match label_of(&digit.as_ref().unwrap_or(&token).text) {
+            Some(Label::Exact(n @ 1..=24)) => Some(n),
+            _ => None,
+        };
+        if ordinal.is_some() && number.is_none_or(|n| ordinal == Some(n)) {
+            let after = read_past(p, mark.word_cut)?;
+            if after.read.text.trim().eq_ignore_ascii_case(suffix) {
+                owned.original = Some(p.adopt(mark.word_cut, after, margin));
+                narrowed_box = true;
+            }
+        }
+        DecisionTrace::push(&mut p.decisions, || json!({
+            "rule":"compact_numeral_and_period","literal":token.text,
+            "digit":digit.as_ref().map(|d| &d.text),
+            "word":suffix,"cut_x":mark.word_cut,"accepted":narrowed_box
+        }));
     }
     DecisionTrace::push(&mut p.decisions, || {
         json!({"rule":"cut_result", "status":"evaluated",
@@ -430,6 +1164,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_field_after_the_numeral_must_continue_past_the_word() {
+        let frame = crate::split::Frame {
+            cx: 66.,
+            cy: 24.,
+            w: 100.,
+            h: 40.,
+            angle: 0.,
+        };
+        for (extends, joined, expected) in [
+            (true, false, Some(35)),
+            (false, false, None),
+            (true, true, None),
+        ] {
+            let photo = RgbImage::from_fn(150, 50, |x, y| {
+                let rule = y == 34 && x >= 32 && (extends || x < 116);
+                let word = (52..60).contains(&x) && (14..if joined { 35 } else { 25 }).contains(&y);
+                image::Rgb([if rule || word { 50 } else { 220 }; 3])
+            });
+            let ink = (4..44)
+                .map(|y| (16..116).map(|x| photo.get_pixel(x, y)[0] == 50).collect())
+                .collect::<Vec<_>>();
+            assert_eq!(skip_exposed_rule(&photo, frame, &ink, 16), expected);
+        }
+    }
+
+    #[test]
+    fn accepted_prefix_cut_bounds_subsequent_stroke_growth() {
+        let word = Quad([(20., 10.), (80., 10.), (80., 40.), (20., 40.)]);
+        let proposal = Quad([(0., 5.), (100., 15.), (100., 50.), (0., 40.)]);
+        let original = OriginalRead {
+            quad: Quad([(0., 10.), (80., 10.), (80., 40.), (0., 40.)]),
+            crop: GrayImage::from_fn(80, 30, |x, y| {
+                image::Luma([
+                    if (5..10).contains(&x) && (3..27).contains(&y)
+                        || (20..75).contains(&x) && (10..20).contains(&y)
+                    {
+                        0
+                    } else {
+                        255
+                    },
+                ])
+            }),
+            raw: LineRead {
+                text: "1.word".into(),
+                confidence: 1.,
+            },
+        };
+        let result = keep_prefix_out(proposal, word, WritingFrame::Local, &original);
+        let expected = [(15., 6.5), (100., 15.), (100., 50.), (15., 41.5)];
+        for ((x, y), (ex, ey)) in result.0.into_iter().zip(expected) {
+            assert!(
+                (x - ex).hypot(y - ey) < 0.0001,
+                "expected ({ex}, {ey}), got ({x}, {y})"
+            );
+        }
+    }
+
+    #[test]
     fn gap_proposal_stops_on_a_real_stroke_and_rejects_only_marks_or_wide_prefixes() {
         let content = crate::split::Frame {
             cx: 0.,
@@ -466,6 +1258,24 @@ mod tests {
             dotted_offset(&GrayImage::new(212, 52), content, "1.word", &mut None),
             None
         );
+    }
+
+    #[test]
+    fn one_measured_gap_can_separate_a_numeral_from_a_connected_word() {
+        let frame = crate::split::Frame { cx: 90., cy: 24., w: 180., h: 48., angle: 0. };
+        let crop = GrayImage::from_fn(180, 48, |x, y| {
+            let stem = (8..12).contains(&x) && (8..40).contains(&y);
+            let serif = (8..22).contains(&x) && (8..11).contains(&y);
+            let period = (18..21).contains(&x) && (36..40).contains(&y);
+            // A pen stroke with joined rises and falls. A solid bar spanning
+            // half the crop width is correctly suppressed as page ruling.
+            let phase = x % 40;
+            let baseline = 12 + phase.min(40 - phase);
+            let word = (54..174).contains(&x) && (baseline..baseline + 3).contains(&y);
+            image::Luma([if stem || serif || period || word { 20 } else { 235 }])
+        });
+        assert_eq!(dotted_offset(&crop, frame, "1.abstract", &mut None), Some(53));
+        assert_eq!(dotted_offset(&crop, frame, "13.abstract", &mut None), None);
     }
 
     #[test]
@@ -515,6 +1325,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn close_set_period_after_two_digit_strokes_can_end_a_measured_label() {
+        let frame = crate::split::Frame {
+            cx: 0.,
+            cy: 0.,
+            w: 160.,
+            h: 48.,
+            angle: 0.,
+        };
+        let crop = |dy, word_start| {
+            GrayImage::from_fn(160, 48, |x, y| {
+                let digits =
+                    ((2..12).contains(&x) || (16..30).contains(&x)) && (8..40).contains(&y);
+                let dot = (32..36).contains(&x) && (dy..dy + 4).contains(&y);
+                let word = (word_start..word_start + 32).contains(&x) && (9..42).contains(&y);
+                image::Luma([if digits || dot || word { 20 } else { 240 }])
+            })
+        };
+        assert_eq!(
+            dotted_offset(&crop(36, 49), frame, "10.word", &mut None),
+            Some(49)
+        );
+        assert_eq!(
+            dotted_offset(&crop(7, 49), frame, "10.word", &mut None),
+            None
+        );
+        assert_eq!(
+            dotted_offset(&crop(36, 37), frame, "10.word", &mut None),
+            None
+        );
+    }
+
+    #[test]
+    fn printed_period_is_relative_to_the_digit_baseline() {
+        let frame = crate::split::Frame {
+            cx: 80.,
+            cy: 40.,
+            w: 160.,
+            h: 80.,
+            angle: 0.,
+        };
+        let proposal = |dot_top, word_start| {
+            let crop = GrayImage::from_fn(160, 80, |x, y| {
+                let digit = ((2..12).contains(&x) || (17..32).contains(&x)) && (8..32).contains(&y);
+                let dot = (37..42).contains(&x) && (dot_top..dot_top + 4).contains(&y);
+                let word = (word_start..word_start + 64).contains(&x) && (4..75).contains(&y);
+                image::Luma([if digit || dot || word { 20 } else { 240 }])
+            });
+            let photo =
+                RgbImage::from_fn(160, 80, |x, y| image::Rgb([crop.get_pixel(x, y).0[0]; 3]));
+            printed_prefix_offset(&photo, &crop, frame, "12.spy")
+        };
+        assert_eq!(proposal(28, 72), Some(72));
+        assert_eq!(proposal(28, 51), Some(51));
+        assert_eq!(proposal(8, 72), None);
+        assert_eq!(proposal(28, 48), None);
+    }
+
     fn prepared(whole: &str, token: Option<&str>) -> Prepared {
         let quad = Quad([(0., 0.), (160., 0.), (160., 40.), (0., 40.)]);
         Prepared {
@@ -540,6 +1408,74 @@ mod tests {
     }
 
     #[test]
+    fn held_number_requires_isolated_label_ink_before_cutting_the_gap() {
+        for (whole, isolated, suffix, ordinal, held, expected) in [
+            ("11. birth", "11.", "birch", Some(11), true, true),
+            ("11. birth", "11.b", "birth", Some(11), true, false),
+            ("11. birth", "11.", "birth", Some(11), false, false),
+            ("s.lice", "s.", "lice", Some(11), true, false),
+            ("11. birth", "", "birth", Some(11), true, true),
+            ("11. birth", "", "birch", Some(11), true, false),
+            ("q.magic", "9.", "magic", None, true, true),
+            ("q.magic", "9.", "tragic", None, true, false),
+            ("q.magic", "q.", "magic", None, true, false),
+            ("q.magic", "r.", "magic", None, true, false),
+            ("s.lice", "5.", "lice", None, true, false),
+        ] {
+            let mut p = prepared(whole, None);
+            p.cut = None;
+            p.crop = GrayImage::from_fn(160, 40, |x, y| {
+                let ink = (5..34).contains(&y)
+                    && ((3..22).contains(&x) || (65..95).contains(&x) || (98..145).contains(&x));
+                image::Luma([if ink { 10 } else { 250 }])
+            });
+            let mut evidence = label_evidence(&[Candidate {
+                quad: &p.quad,
+                read: Some(whole),
+                token: None,
+                word_like: true,
+            }])
+            .observations
+            .remove(0);
+            let (cut, _) = apply(
+                &mut p,
+                &mut evidence,
+                ordinal,
+                held,
+                false,
+                None,
+                true,
+                0.,
+                |_| {
+                    Ok(LineRead {
+                        text: isolated.into(),
+                        confidence: 0.95,
+                    })
+                },
+                |p, x| {
+                    Ok(Past {
+                        crop: image::imageops::crop_imm(
+                            &p.crop,
+                            x,
+                            0,
+                            p.crop.width() - x,
+                            p.crop.height(),
+                        )
+                        .to_image(),
+                        ranked: p.ranked.clone(),
+                        read: LineRead {
+                            text: suffix.into(),
+                            confidence: 0.8,
+                        },
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(cut, expected, "{whole} / {isolated} / held={held}");
+        }
+    }
+
+    #[test]
     fn cell_ordinal_does_not_authorise_cutting_a_word_internal_gap() {
         for (whole, token) in [("Spoon", "sp"), ("churn", "Ch"), ("artwork", "art")] {
             let mut p = prepared(whole, Some(token));
@@ -554,6 +1490,7 @@ mod tests {
                 Some(Evidence::Cell(Label::Exact(8))),
                 true,
                 0.15,
+                |_| panic!("cell numbering alone cannot trigger prefix OCR"),
                 |_, _| panic!("cell numbering is not prefix ink evidence"),
             )
             .unwrap();
@@ -600,6 +1537,7 @@ mod tests {
                 labelled.evidence[0],
                 true,
                 CROP_MARGIN,
+                |_| panic!("this example has no held sequence"),
                 |p, cut| {
                     reads += 1;
                     Ok(Past {

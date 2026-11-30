@@ -15,6 +15,8 @@
 #[cfg(feature = "onnx")]
 mod coloured_fields;
 #[cfg(feature = "onnx")]
+pub(crate) use coloured_fields::fragmented_pen_word;
+#[cfg(feature = "onnx")]
 mod dotted_numbers;
 #[cfg(feature = "onnx")]
 mod ink_rows;

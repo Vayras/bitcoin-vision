@@ -86,6 +86,27 @@ pub struct WordEvidence {
 }
 
 impl WordEvidence {
+    /// A held ordinal can vote on traversal only if it was independently read.
+    pub(super) fn observed_number(&self, held: Option<u32>) -> Option<u32> {
+        held.filter(|&n| {
+            !self.conflict && self.labels.iter().any(|l| !l.ambiguous && l.ordinal == Some(n))
+        })
+    }
+
+    /// The whole crop and the isolated prefix independently identified the same
+    /// dotted number. A classifier-approved trim alone can cut a real letter.
+    pub(super) fn confirmed_prefix_cut(&self) -> Option<&OriginalRead> {
+        let original = self.original.as_ref()?;
+        let prefix = crate::numbering::dotted::prefix(&original.raw.text)?;
+        let Label::Exact(number) = prefix.label() else {
+            return None;
+        };
+        self.labels
+            .iter()
+            .any(|l| l.origin == "token" && l.dotted && l.ordinal == Some(number))
+            .then_some(original)
+    }
+
     /// Diagnostic serialization shared by CLI consumers. Original crop pixels
     /// are exported separately as original_crop, not fabricated from this box.
     pub fn to_json(&self) -> serde_json::Value {

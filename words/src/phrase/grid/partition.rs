@@ -10,6 +10,9 @@ impl Grid {
         q: &Quad,
         writing: WritingFrame,
     ) -> Vec<Quad> {
+        if let Some(word) = self.adjacent_recovery(q) {
+            return vec![*q, word];
+        }
         let b = Bounds::of(&writing.project(q));
         let pieces: Vec<_> = self
             .columns

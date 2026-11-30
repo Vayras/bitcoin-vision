@@ -62,7 +62,7 @@ impl Input {
         }
         let mut owner = vec![None; self.quads.len()];
         for (g, (members, _)) in groups.iter().enumerate() {
-            assert!(members.len() >= 2);
+            assert!(!members.is_empty());
             for &i in members {
                 assert!(!self.rescue[i] && owner[i].is_none());
                 owner[i] = Some(g);

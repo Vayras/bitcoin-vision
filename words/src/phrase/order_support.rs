@@ -1,4 +1,4 @@
-//! Default ordinal dominance comes from layout dimensions, never checksums.
+//! Choose a geometric traversal from observed item numbers and layout dimensions.
 use super::*;
 
 /// Counts of retained geometric groups in the shared writing frame.
@@ -30,7 +30,12 @@ impl OrderSupport {
     }
 
     pub(super) fn measure(quads: &[Quad], writing: WritingFrame) -> Self {
-        let layout = crate::layout::PageLayout::with_writing(quads, writing);
+        let retained: Vec<_> = (0..quads.len()).collect();
+        let layout = crate::layout::PageLayout::reading(quads, &retained, writing);
+        Self::from_layout(&layout)
+    }
+
+    fn from_layout(layout: &crate::layout::PageLayout) -> Self {
         Self {
             columns: layout.columns.len(),
             rows: layout.rows.len(),
@@ -38,17 +43,55 @@ impl OrderSupport {
     }
 }
 
+impl PageScan {
+    /// Freeze the physical walks after every cut, replacement and keep decision.
+    /// A removed heading or a replacement's parent must not set a word's final position.
+    pub(super) fn settle_reading_order(
+        &mut self,
+        writing: WritingFrame,
+        progress: &mut Stage<'_>,
+    ) -> Option<Vec<usize>> {
+        let (retained, excluded): (Vec<_>, _) =
+            (0..self.words.len()).partition(|&i| !self.words[i].stray);
+        if retained.is_empty() {
+            return None;
+        }
+        let layout =
+            crate::layout::PageLayout::reading(self.words.iter().map(|w| &w.quad), &retained, writing);
+        let (columns, rows) = layout.including_excluded(&excluded);
+        for (rank, &i) in rows.iter().enumerate() {
+            self.words[i].row_rank = rank;
+        }
+        if columns.iter().copied().eq(0..self.words.len()) {
+            return None;
+        }
+        for (rank, &i) in columns.iter().enumerate() {
+            self.words[i].column_rank = rank;
+        }
+        Some(self.reindex_words(progress))
+    }
+}
+
 // Deliberately no checksum or word-confidence parameters: neither is layout.
 pub(super) fn decide(
-    numbered: bool,
-    same: bool,
+    columns: &[usize],
+    rows: &[usize],
+    observed: Option<&[Option<u32>]>,
     support: &OrderSupport,
 ) -> (InitialOrder, bool, &'static str) {
-    if numbered {
-        (InitialOrder::Numbers, false, "held_numbers")
-    } else if same {
-        (InitialOrder::Columns, false, "same_retained_traversal")
-    } else if let Some(order) = support.preferred() {
+    if columns == rows {
+        return (InitialOrder::Columns, false, "same_retained_traversal");
+    }
+    if let Some(numbers) = observed {
+        use crate::numbering::inversions;
+        use std::cmp::Ordering;
+        match inversions(numbers, columns).cmp(&inversions(numbers, rows)) {
+            Ordering::Less => return (InitialOrder::Columns, false, "held_numbers"),
+            Ordering::Greater => return (InitialOrder::Rows, false, "held_numbers"),
+            Ordering::Equal => {}
+        }
+    }
+    if let Some(order) = support.preferred() {
         // Preserve the user's default even near a tie, but do not present it
         // as settled when one missed/extra group could erase the preference.
         let sensitive = support.columns.abs_diff(support.rows) <= 1;
@@ -117,7 +160,9 @@ mod tests {
     }
 
     #[test]
-    fn labels_override_dimension_and_ties_never_claim_order_confirmation() {
+    fn only_distinguishing_labels_override_the_layout_default() {
+        let down = [0, 1, 2, 3];
+        let across = [0, 2, 1, 3];
         for (columns, rows) in [
             (2, 6),
             (6, 2),
@@ -129,12 +174,18 @@ mod tests {
             (4, 2),
         ] {
             let support = OrderSupport { columns, rows };
-            assert_eq!(
-                decide(true, false, &support),
-                (InitialOrder::Numbers, false, "held_numbers")
-            );
-            assert!(!decide(false, true, &support).1);
-            let (order, review, _) = decide(false, false, &support);
+            let ascending = [None, Some(2), Some(3), None];
+            let swapped = [None, Some(3), Some(2), None];
+            assert_eq!(decide(&down, &across, Some(&ascending), &support),
+                (InitialOrder::Columns, false, "held_numbers"));
+            assert_eq!(decide(&down, &across, Some(&swapped), &support),
+                (InitialOrder::Rows, false, "held_numbers"));
+            assert_eq!(decide(&down, &down, Some(&swapped), &support),
+                (InitialOrder::Columns, false, "same_retained_traversal"));
+            let tied = [Some(1), None, None, Some(4)];
+            let fallback = decide(&down, &across, None, &support);
+            assert_eq!(decide(&down, &across, Some(&tied), &support), fallback);
+            let (order, review, _) = fallback;
             assert_eq!(review, columns.abs_diff(rows) <= 1);
             assert_eq!(order, support.preferred().unwrap_or(InitialOrder::Columns));
         }

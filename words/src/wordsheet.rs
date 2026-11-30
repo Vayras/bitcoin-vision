@@ -322,77 +322,85 @@ stage! {
         crop_reader: &dyn Fn(&RgbImage, &Quad) -> Result<WordBox, String>,
         observer: Option<&dyn crate::progress::Observer>,
     ) -> Result<Option<(PageScan, Vec<crate::progress::FinalRegion>)>, String> {
-        use crate::progress::{RegionState, Stage};
-        let gray = image::DynamicImage::ImageRgb8(photo.clone()).into_luma8();
-        let Some((located, rectified, rows)) = identify(&gray) else {
-            return Ok(None);
-        };
-        crate::progress::emit(observer, || {
-            let card = WordSheet.bounds();
-            crate::progress::Event::Form {
-                outline: [
-                    (card.x, card.y),
-                    (card.x + card.w, card.y),
-                    (card.x + card.w, card.y + card.h),
-                    (card.x, card.y + card.h),
-                ]
-                .map(|(x, y)| {
-                    let (px, py) = located.to_photo(x, y);
-                    (px as f32, py as f32)
-                }),
-            }
-        });
-        let mut progress = Stage::geometry(observer, WordSheet::FIELDS);
-        let quads: Vec<_> = (0..WordSheet::FIELDS)
-            .map(|i| {
-                let interior = rows.interior(i, WordSheet::MARGIN);
-                let search = rows.interior(i, WordSheet::INK_SEARCH);
-                let tight = ink_bounds(&rectified, &search, &interior, RECTIFIED_PX_PER_MM)
-                    .unwrap_or(interior);
-                let corners = [
-                    (tight.x, tight.y),
-                    (tight.x + tight.w, tight.y),
-                    (tight.x + tight.w, tight.y + tight.h),
-                    (tight.x, tight.y + tight.h),
-                ]
-                .map(|(x, y)| {
-                    let (px, py) = located.to_photo(x, y);
-                    (px as f32, py as f32)
-                });
-                let quad = Quad(clockwise(corners));
-                progress.region(i, &quad, RegionState::Found);
-                quad
-            })
-            .collect();
-        progress.reading();
-        let mut words = Vec::with_capacity(WordSheet::FIELDS);
-        for (i, quad) in quads.into_iter().enumerate() {
-            progress.region(i, &quad, RegionState::Reading);
-            let mut word = crop_reader(photo, &quad).map_err(|e| format!("field {}: {e}", i + 1))?;
-            word.column_rank = i;
-            word.row_rank = i;
-            crate::phrase::DecisionTrace::push(&mut word.evidence.decisions, || {
-                serde_json::json!({"rule":"worksheet_layout","status":"evaluated",
-                    "field":i,"reason":"registered field; no freeform label, region or replacement passes"})
-            });
-            progress.settled(i, &word);
-            progress.read_done(i + 1);
-            words.push(word);
-        }
-        progress.checking();
-        let mut scan = PageScan {
-            page_direction: None,
-            width: photo.width(),
-            height: photo.height(),
-            words,
-            numbering: Numbering::None,
-            join_trials: Vec::new(),
-            sources: Vec::new(), // Registered fields, not raw detector observations.
-        };
-        let regions = progress.into_regions();
-        crate::phrase::history::terminal(&mut scan, &regions, "scan_return");
-        Ok(Some((scan, regions)))
+        read_fields(photo, |quad, _| crop_reader(photo, quad), observer)
     }
+}
+
+fn read_fields(
+    photo: &RgbImage,
+    read_field: impl Fn(&Quad, bool) -> Result<WordBox, String>,
+    observer: Option<&dyn crate::progress::Observer>,
+) -> Result<Option<(PageScan, Vec<crate::progress::FinalRegion>)>, String> {
+    use crate::progress::{RegionState, Stage};
+    let gray = image::DynamicImage::ImageRgb8(photo.clone()).into_luma8();
+    let Some((located, rectified, rows)) = identify(&gray) else {
+        return Ok(None);
+    };
+    crate::progress::emit(observer, || {
+        let card = WordSheet.bounds();
+        crate::progress::Event::Form {
+            outline: [
+                (card.x, card.y),
+                (card.x + card.w, card.y),
+                (card.x + card.w, card.y + card.h),
+                (card.x, card.y + card.h),
+            ]
+            .map(|(x, y)| {
+                let (px, py) = located.to_photo(x, y);
+                (px as f32, py as f32)
+            }),
+        }
+    });
+    let mut progress = Stage::geometry(observer, WordSheet::FIELDS);
+    let fields: Vec<_> = (0..WordSheet::FIELDS)
+        .map(|i| {
+            let interior = rows.interior(i, WordSheet::MARGIN);
+            let search = rows.interior(i, WordSheet::INK_SEARCH);
+            let ink = ink_bounds(&rectified, &search, &interior, RECTIFIED_PX_PER_MM);
+            let tight = ink.unwrap_or(interior);
+            let corners = [
+                (tight.x, tight.y),
+                (tight.x + tight.w, tight.y),
+                (tight.x + tight.w, tight.y + tight.h),
+                (tight.x, tight.y + tight.h),
+            ]
+            .map(|(x, y)| {
+                let (px, py) = located.to_photo(x, y);
+                (px as f32, py as f32)
+            });
+            let quad = Quad(clockwise(corners));
+            progress.region(i, &quad, RegionState::Found);
+            (quad, ink.is_some())
+        })
+        .collect();
+    progress.reading();
+    let mut words = Vec::with_capacity(WordSheet::FIELDS);
+    for (i, (quad, has_ink)) in fields.into_iter().enumerate() {
+        progress.region(i, &quad, RegionState::Reading);
+        let mut word = read_field(&quad, has_ink).map_err(|e| format!("field {}: {e}", i + 1))?;
+        word.column_rank = i;
+        word.row_rank = i;
+        crate::phrase::DecisionTrace::push(&mut word.evidence.decisions, || {
+            serde_json::json!({"rule":"worksheet_layout","status":"evaluated",
+                "field":i,"ink_detected":has_ink,"reason":"registered field; no freeform label, region or replacement passes"})
+        });
+        progress.settled(i, &word);
+        progress.read_done(i + 1);
+        words.push(word);
+    }
+    progress.checking();
+    let mut scan = PageScan {
+        page_direction: None,
+        width: photo.width(),
+        height: photo.height(),
+        words,
+        numbering: Numbering::None,
+        join_trials: Vec::new(),
+        sources: Vec::new(), // Registered fields, not raw detector observations.
+    };
+    let regions = progress.into_regions();
+    crate::phrase::history::terminal(&mut scan, &regions, "scan_return");
+    Ok(Some((scan, regions)))
 }
 
 stage! {
@@ -405,9 +413,8 @@ stage! {
         recogniser: Option<&Recogniser>,
         margin: f32,
     ) -> Result<Option<PageScan>, String> {
-        read_with(photo, &|photo, quad| {
-            read_crop(photo, quad, reader, recogniser, margin)
-        })
+        read_observed(photo, reader, recogniser, margin, None)
+            .map(|value| value.map(|(scan, _)| scan))
     }
 }
 
@@ -420,9 +427,17 @@ stage! {
         margin: f32,
         observer: Option<&dyn crate::progress::Observer>,
     ) -> Result<Option<(PageScan, Vec<crate::progress::FinalRegion>)>, String> {
-        read_with_observed(
+        read_fields(
             photo,
-            &|photo, quad| read_crop(photo, quad, reader, recogniser, margin),
+            |quad, has_ink| {
+                let mut word = read_crop(photo, quad, reader, recogniser, margin)?;
+                // Ink inside a registered word field supports a confirmed reading even
+                // when the letter reader mistakes every letter for a digit.
+                if has_ink && word.stray && word.verdict() == crate::words::Verdict::Accept {
+                    word.set_stray_recorded(false, "worksheet_layout", "ink_in_confirmed_word_field");
+                }
+                Ok(word)
+            },
             observer,
         )
     }

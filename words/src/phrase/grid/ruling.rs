@@ -1,6 +1,218 @@
 //! Ruling must continue outside both sides of the measured word box.
 use super::*;
 
+/// Printed ruling can be darker than faint handwriting and can begin
+/// inside a crop. Where their colours separate, remove only long thin
+/// components of the *other* ink. A different-coloured letter or a small
+/// mark alone cannot establish a rule. The reader still sees the photo.
+pub(super) fn strip_different_ink(
+    photo: &RgbImage,
+    frame: Frame,
+    body: Bounds,
+    ink: &mut [Vec<bool>],
+) -> usize {
+    let h = ink.len();
+    let Some(w) = ink.first().map(Vec::len) else {
+        return 0;
+    };
+    let (ox, oy) = (w as f32 / 2., h as f32 / 2.);
+    let (s, c) = frame.angle.to_radians().sin_cos();
+    let colour = |x: usize, y: usize| {
+        let (x, y) = (x as f32 + 0.5 - ox, y as f32 + 0.5 - oy);
+        let (px, py) = (frame.cx + x * c + y * s, frame.cy - x * s + y * c);
+        if px < 0. || py < 0. || px >= photo.width() as f32 || py >= photo.height() as f32 {
+            return None;
+        }
+        let [r, g, b] = photo.get_pixel(px as u32, py as u32).0.map(i16::from);
+        Some([r - g, g - b, b - r])
+    };
+    let mut samples: [Vec<i16>; 3] = Default::default();
+    for (y, row) in ink.iter().enumerate() {
+        let cy = y as f32 + 0.5 - oy;
+        if cy < body.t + 0.25 * body.h() || cy > body.b - 0.25 * body.h() {
+            continue;
+        }
+        for (x, &dark) in row.iter().enumerate() {
+            let cx = x as f32 + 0.5 - ox;
+            if dark && cx >= body.l && cx < body.r {
+                if let Some(value) = colour(x, y) {
+                    for (channel, v) in samples.iter_mut().zip(value) {
+                        channel.push(v);
+                    }
+                }
+            }
+        }
+    }
+    if samples[0].len() < 20 {
+        return 0;
+    }
+    let pen = samples.map(|mut channel| {
+        let n = channel.len();
+        channel.sort_unstable();
+        let centre = channel[n / 2];
+        let spread = channel[3 * n / 4] - channel[n / 4];
+        (centre, (3 * spread).max(24))
+    });
+    let mut different = Vec::with_capacity(h);
+    let mut n_different = 0;
+    for (y, row) in ink.iter().enumerate() {
+        let mask = row
+            .iter()
+            .enumerate()
+            .map(|(x, &dark)| {
+                dark && colour(x, y).is_some_and(|pixel| {
+                    pen.iter()
+                        .zip(pixel)
+                        .any(|(&(centre, limit), v)| (centre - v).abs() > limit)
+                })
+            })
+            .collect::<Vec<_>>();
+        n_different += mask.iter().filter(|&&v| v).count();
+        different.push(mask);
+    }
+    if (n_different as f32) < body.h() {
+        return 0;
+    }
+    let components = ink_width::label_components(&different);
+    let ruled: Vec<_> = components
+        .bounds
+        .iter()
+        .enumerate()
+        .map(|(id, &[l, t, r, b])| {
+            let (width, height) = ((r - l) as f32, (b - t) as f32);
+            if id == 0 {
+                return false;
+            }
+            let thin = (0.09 * body.h()).max(2.);
+            if width >= body.h()
+                && height <= 0.18 * width
+                && components.sizes[id] as f32 <= width * thin
+            {
+                return true;
+            }
+            // An adaptive threshold can break a pale notebook margin into
+            // letter-height pieces. Examine the original colour on both
+            // extensions before treating an isolated upright as printed ink.
+            if height < 0.45 * body.h()
+                || width > 0.18 * height
+                || components.sizes[id] as f32 > height * thin
+                || !(r as f32 <= ox + body.l || l as f32 >= ox + body.r)
+            {
+                return false;
+            }
+            let centre = |y: usize| {
+                let mut xs = (l..r).filter(|&x| components.ids[y * w + x] == id);
+                let first = xs.next()?;
+                Some((first + xs.last().unwrap_or(first)) as f32 / 2.)
+            };
+            let (Some(first), Some(last)) = (centre(t), centre(b - 1)) else {
+                return false;
+            };
+            let slope = (last - first) / (height - 1.).max(1.);
+            let flank = thin.ceil() as usize + 2;
+            let strength = |y: usize| {
+                let x = (first + slope * (y as f32 - t as f32)).round() as isize;
+                if x < flank as isize || x + flank as isize >= w as isize {
+                    return false;
+                }
+                let x = x as usize;
+                let (Some(left), Some(right)) = (colour(x - flank, y), colour(x + flank, y)) else {
+                    return false;
+                };
+                (x.saturating_sub(2)..=(x + 2).min(w - 1)).any(|u| {
+                    colour(u, y).is_some_and(|v| {
+                        (0..3).any(|c| {
+                            let lo = left[c].min(right[c]);
+                            let hi = left[c].max(right[c]);
+                            v[c] < lo - 16 || v[c] > hi + 16
+                        })
+                    })
+                })
+            };
+            let reach = (body.h() * 0.5).ceil() as usize;
+            t >= reach
+                && b + reach <= h
+                && (0..reach).filter(|&i| strength(t - 1 - i)).count() * 5 >= 4 * reach
+                && (0..reach).filter(|&i| strength(b + i)).count() * 5 >= 4 * reach
+        })
+        .collect();
+    // A pen stem divides a printed line into two colour components. The
+    // second piece can be shorter than a letter at the end of the field.
+    // Recognize the continuation only across an inked crossing of the same
+    // band. Preserve the intervening pen pixels.
+    let mut segments = ruled.clone();
+    let crossing_width = (0.09 * body.h()).ceil().max(2.) as usize;
+    for (id, &[l, t, r, b]) in components.bounds.iter().enumerate().skip(1) {
+        if ruled[id] || r - l <= b - t || b - t > crossing_width {
+            continue;
+        }
+        segments[id] =
+            components
+                .bounds
+                .iter()
+                .enumerate()
+                .skip(1)
+                .any(|(source, &[sl, st, sr, sb])| {
+                    if !ruled[source] || sr - sl <= sb - st {
+                        return false;
+                    }
+                    let (a, z) = if sr <= l {
+                        (sr, l)
+                    } else if r <= sl {
+                        (r, sl)
+                    } else {
+                        return false;
+                    };
+                    let top = t.max(st);
+                    let bottom = b.min(sb);
+                    top > 0
+                        && bottom < h
+                        && top < bottom
+                        && a < z
+                        && z - a <= crossing_width
+                        && (a..z).all(|x| (top..bottom).any(|y| ink[y][x]))
+                        && (a..z).any(|x| ink[top - 1][x] && ink[bottom][x])
+                });
+    }
+    // At the intersection of two inks, their mixed colour can resemble the
+    // form. Preserve a short crossing where the same column has continuous
+    // pen ink immediately above and below a measured horizontal rule.
+    let mut removed = 0;
+    let thin = (0.09 * body.h()).ceil().max(2.) as usize;
+    for x in 0..w {
+        let mut y = 0;
+        while y < h {
+            let id = components.ids[y * w + x];
+            if !segments[id] {
+                y += 1;
+                continue;
+            }
+            let start = y;
+            while y < h && components.ids[y * w + x] == id {
+                y += 1;
+            }
+            let [l, t, r, b] = components.bounds[id];
+            let pen_at = |row: usize| ink[row][x] && !different[row][x];
+            if r - l > b - t
+                && y - start <= thin
+                && start >= 2
+                && y + 1 < h
+                && pen_at(start - 1)
+                && pen_at(start - 2)
+                && pen_at(y)
+                && pen_at(y + 1)
+            {
+                continue;
+            }
+            for row in &mut ink[start..y] {
+                row[x] = false;
+            }
+            removed += y - start;
+        }
+    }
+    removed
+}
+
 pub(super) fn strip_context_rules(
     photo: &RgbImage,
     frame: Frame,

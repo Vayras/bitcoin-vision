@@ -25,19 +25,19 @@ pub struct ReviewPage {
     pub columns: Vec<u32>,
     /// Observation indices in row order, including inactive alternatives.
     pub rows: Vec<u32>,
-    /// Observation indices in label order, including inactive alternatives.
+    /// Selected row or column traversal for a numbered page, or columns otherwise.
     pub numbered: Vec<u32>,
     /// Whether the kept column-order words pass BIP39 checksum.
     pub columns_pass: bool,
     /// Whether the kept row-order words pass BIP39 checksum.
     pub rows_pass: bool,
-    /// Whether the kept number-order words pass BIP39 checksum.
+    /// Whether the kept words in `numbered` pass BIP39 checksum.
     pub numbered_pass: bool,
     /// Whether dotted-label evidence establishes a numbered list.
     pub list_numbered: bool,
     /// What the observed labels established, independently of checksum.
     pub numbering: ReviewNumbering,
-    /// `numbers`, `rows`, or `columns` according to the native stage.
+    /// `rows` or `columns` according to the native stage.
     pub initial_order: &'static str,
     /// Whether that order needs a human check.
     pub order_requires_review: bool,
@@ -275,13 +275,20 @@ impl ScanResult {
                 unresolved: unresolved.iter().map(|&i| i as u32).collect(),
             },
         };
+        let columns: Vec<_> = (0..scan.words.len() as u32).collect();
+        let rows: Vec<_> = scan.by_rows().into_iter().map(|i| i as u32).collect();
+        let numbered = if scan.numbered() && initial.order == crate::phrase::InitialOrder::Rows {
+            rows.clone()
+        } else {
+            columns.clone()
+        };
         ReviewPage {
             found: self.found,
             width: scan.width,
             height: scan.height,
-            columns: (0..scan.words.len()).map(|i| i as u32).collect(),
-            rows: scan.by_rows().into_iter().map(|i| i as u32).collect(),
-            numbered: scan.by_numbers().into_iter().map(|i| i as u32).collect(),
+            columns,
+            rows,
+            numbered,
             columns_pass: initial.columns_pass,
             rows_pass: initial.rows_pass,
             numbered_pass: initial.numbered_pass,

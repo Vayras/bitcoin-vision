@@ -28,6 +28,43 @@ fn leading_group(members: &[(usize, Quad)], writing: WritingFrame) -> (Vec<usize
     (included, union)
 }
 
+/// A vertical strip through several numbered rows can have its midpoint
+/// beside a word. Keep it out of that word's extent when a separate body
+/// lies wholly to one side and occupies only the assigned row centre.
+fn crosses_other_row(strip: Bounds, row: usize, rows: &[f32]) -> bool {
+    rows.iter()
+        .enumerate()
+        .any(|(i, y)| i != row && strip.t <= *y && *y <= strip.b)
+}
+
+fn row_word_members(
+    members: &[(usize, Quad)],
+    writing: WritingFrame,
+    row: usize,
+    rows: &[f32],
+) -> Vec<(usize, Quad)> {
+    let bounds: Vec<_> = members
+        .iter()
+        .map(|(_, q)| Bounds::of(&writing.project(q)))
+        .collect();
+    members
+        .iter()
+        .zip(&bounds)
+        .filter(|(_, b)| {
+            let crosses = b.h() > b.w() && crosses_other_row(**b, row, rows);
+            !(crosses
+                && bounds.iter().any(|body| {
+                    body.w() > body.h()
+                        && body.t <= rows[row]
+                        && rows[row] <= body.b
+                        && !crosses_other_row(*body, row, rows)
+                        && (b.r <= body.l || b.l >= body.r)
+                }))
+        })
+        .map(|(m, _)| *m)
+        .collect()
+}
+
 pub(super) fn complete_rows(rows: &mut Vec<f32>, column: ColumnBounds) {
     if rows.len() < 2 {
         return;
@@ -60,8 +97,8 @@ impl Grid {
         writing: WritingFrame,
         _margin: f32,
     ) -> Vec<(Vec<usize>, Quad)> {
-        let mut groups: std::collections::BTreeMap<(usize, usize), Vec<(usize, Quad)>> =
-            Default::default();
+        let mut quads = Vec::new();
+        let mut assignments = Vec::new();
         for (i, q) in ordinary {
             // Geometry owns membership. A blank/numeric fragment read cannot
             // veto ink in the word cell: recognize the assembled word instead.
@@ -91,18 +128,89 @@ impl Grid {
                 .unwrap();
             // The outer cells terminate at the established list extent, not
             // at a guessed extra row. Their vertical bounds own centres only.
+            quads.push(effective);
+            assignments.push((*i, column, row, b.t <= rows[row] && rows[row] <= b.b));
+        }
+        // A small contour in the gap can be nearer the next row even though
+        // its ink connects to the previous word. Resolve this before the
+        // cell union erases the contour and its original extent.
+        let owners = crate::phrase::letter_loops::owners(photo, writing, &quads, |i| {
+            let (_, col, row, spans_centre) = assignments[i];
+            !spans_centre
+                && assignments
+                    .iter()
+                    .any(|&(_, c, r, spans)| spans && c == col && r == row)
+        });
+        let mut groups = std::collections::BTreeMap::<(usize, usize), Vec<(usize, Quad)>>::new();
+        for (i, &(source, col, mut row, _)) in assignments.iter().enumerate() {
+            if let Some(owner) = owners[i] {
+                let (parent, parent_col, parent_row, spans_centre) = assignments[owner];
+                if parent_col == col && parent_row.abs_diff(row) == 1 && spans_centre {
+                    DecisionTrace::push(&mut self.decisions, || {
+                        json!({
+                            "rule":"connected_cell_fragment","source":source,"parent":parent,
+                            "column":col,"nearest_row":row,"connected_row":parent_row
+                        })
+                    });
+                    row = parent_row;
+                }
+            }
             groups
-                .entry((column, row))
+                .entry((col, row))
                 .or_default()
-                .push((*i, effective));
+                .push((source, quads[i]));
         }
         groups
             .into_iter()
             .filter_map(|((column, row), members)| {
-                if members.len() < 2 {
-                    return None;
+                if let [(id, contour)] = members.as_slice() {
+                    // A detector can return just the middle stroke of a word.
+                    // Compare it with the adjacent row spacing before trusting
+                    // it as the scale for a search for the rest of the ink.
+                    let rows = &self.row_centres[column];
+                    let previous = row.saturating_sub(1);
+                    let pitch = rows[previous + 1] - rows[previous];
+                    let seed = Bounds::of(&writing.project(contour));
+                    // A tiny central fragment may cover a whole lowercase
+                    // letter's height but less than one row pitch in width.
+                    if seed.h() >= 0.55 * pitch {
+                        return None;
+                    }
+                    let small = super::numbered_ink::small_contour(seed, pitch);
+                    let clearance = if small { 2. } else { (0.15 * seed.h()).max(2.) };
+                    let field = self.row_support.get(column)?.get(row)?.as_ref()?.bounds;
+                    let mut measure = |source: Option<Bounds>| {
+                        let measured = super::numbered_ink::measure(
+                            photo, writing, field.l, field.r, rows[row], pitch, 0.55 * pitch,
+                            0., 42, source,
+                        );
+                        let accepted = measured.filter(|word| {
+                            word.l <= seed.l + 2. && word.r >= seed.r - 2.
+                                && word.t <= seed.t + clearance && word.b >= seed.b - clearance
+                                && (!small || word.h() >= seed.h() * 2.)
+                        });
+                        DecisionTrace::push(&mut self.decisions, || json!({
+                            "rule":"cell_contour_measurement","column":column,"row":row,
+                            "row_pitch":pitch,"detected":contour.0,"split_connected_rows":source.is_some(),
+                            "measured":measured.map(|b| writing.unproject(&b.quad()).0),
+                            "accepted":accepted.is_some()
+                        }));
+                        accepted
+                    };
+                    let word = if small {
+                        measure(None).or_else(|| measure(Some(seed)))
+                    } else {
+                        measure(Some(seed))
+                    }?;
+                    let quad = writing.unproject(&word.quad());
+                    DecisionTrace::push(&mut self.decisions, || json!({
+                        "rule":"thin_cell_contour","column":column,"row":row,
+                        "detected":contour.0,"measured":quad.0
+                    }));
+                    return Some((vec![*id], quad));
                 }
-                let (included, mut union) = leading_group(&members, writing);
+                let same_row = row_word_members(&members, writing, row, &self.row_centres[column]);
+                let (included, mut union) = leading_group(&same_row, writing);
                 DecisionTrace::push(&mut self.decisions, || {
                     json!({"rule":"grid_cell_merge_gap","status":"evaluated",
                         "column":column,"row":row,"source_index_space":"after_column_partition_before_cell_coalescence",
@@ -111,7 +219,8 @@ impl Grid {
                         "members":members.iter().map(|(i,q)|json!({"observation":i,"quad":q.0})).collect::<Vec<_>>(),
                         "extent_quad":writing.unproject(&union.quad()).0,
                         "max_gap":"max(left_height, right_height, 0.5 * left_width, 0.5 * right_width)",
-                        "reason":"leading_group_only; distant_tail_consumed_without_independent_read",
+                        "cross_row_strips":members.iter().filter(|m| !same_row.iter().any(|s| s.0 == m.0)).map(|m|m.0).collect::<Vec<_>>(),
+                        "reason":"single_row_word_and_nearby_fragments",
                         "recognition_independent":true})
                 });
                 // The cell owns the nearby detected fragments, not every dark pixel
@@ -177,6 +286,25 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tall_strip_alongside_word_cannot_belong_to_one_row() {
+        let quad = |l, t, r, b| Bounds { l, t, r, b }.quad();
+        let body = (1, quad(80., 95., 170., 123.));
+        let strip = (2, quad(60., 50., 65., 171.));
+        let letter = (3, quad(77., 91., 79., 121.));
+        let retained = row_word_members(
+            &[body, strip, letter],
+            WritingFrame::Local,
+            1,
+            &[69., 109., 150.],
+        );
+        assert_eq!(retained, vec![body, letter]);
+        assert_eq!(
+            row_word_members(&[strip], WritingFrame::Local, 1, &[69., 109., 150.]),
+            vec![strip]
+        );
+    }
+
     #[test]
     fn distant_tail_is_not_word_extent_but_close_terminal_fragments_are() {
         let rect = |l, r| {
@@ -291,6 +419,48 @@ mod tests {
             event["source_index_space"],
             "after_column_partition_before_cell_coalescence"
         );
+    }
+
+    #[test]
+    fn an_interrow_loop_joins_its_connected_word() {
+        let rect = |l, t, r, b| Bounds { l, t, r, b }.quad();
+        let mut grid = Grid {
+            columns: vec![ColumnBounds {
+                intercept: 0.,
+                slope: 0.,
+                right: 160.,
+                right_slope: 0.,
+                top: 0.,
+                bottom: 100.,
+            }],
+            row_centres: vec![vec![30., 68.]],
+            ..Grid::default()
+        };
+        let mut photo = RgbImage::from_pixel(160, 100, image::Rgb([235; 3]));
+        for y in 23..56 {
+            for x in 48..51 {
+                photo.put_pixel(x, y, image::Rgb([20; 3]));
+            }
+        }
+        for x in 23..84 {
+            for y in 66..70 {
+                photo.put_pixel(x, y, image::Rgb([20; 3]));
+            }
+        }
+        let detections = [
+            (0, rect(10., 18., 100., 43.)),
+            (1, rect(44., 46., 58., 59.)),
+            (2, rect(17., 60., 98., 79.)),
+        ];
+        let groups = grid.cell_groups(&photo, &detections, WritingFrame::Local, 0.);
+        assert_eq!(groups[0].0, vec![0, 1]);
+        for y in 44..46 {
+            for x in 48..51 {
+                photo.put_pixel(x, y, image::Rgb([235; 3]));
+            }
+        }
+        let groups = grid.cell_groups(&photo, &detections, WritingFrame::Local, 0.);
+        assert_eq!(groups[0].0, vec![1, 2]);
     }
 
     #[test]

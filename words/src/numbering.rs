@@ -190,6 +190,16 @@ impl Numbering {
 /// is held. This does not gate the independent dotted-list mode.
 pub const MIN_RUN: usize = 8;
 
+/// Count pairs of observed numbers that run backwards along a physical traversal.
+pub(crate) fn inversions(numbers: &[Option<u32>], order: &[usize]) -> usize {
+    let values: Vec<_> = order.iter().filter_map(|&i| numbers[i]).collect();
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, value)| values[..i].iter().filter(|&previous| previous > value).count())
+        .sum()
+}
+
 stage! {
     /// Fits the labels to the run 1…N. `labels[i]` is box i's label, or
     /// `None` for a box with none; `columns` and `rows` are the two
@@ -228,14 +238,7 @@ stage! {
         if numbers.iter().flatten().count() < MIN_RUN {
             return Numbering::None;
         }
-        let values_in = |order: &[usize]| -> Vec<u32> { order.iter().filter_map(|&i| numbers[i]).collect() };
-        let inversions = |values: &[u32]| {
-            (0..values.len())
-                .flat_map(|a| (a + 1..values.len()).map(move |b| (a, b)))
-                .filter(|&(a, b)| values[a] > values[b])
-                .count()
-        };
-        let order: Vec<usize> = if inversions(&values_in(rows)) < inversions(&values_in(columns)) {
+        let order: Vec<usize> = if inversions(&numbers, rows) < inversions(&numbers, columns) {
             rows.to_vec()
         } else {
             columns.to_vec()

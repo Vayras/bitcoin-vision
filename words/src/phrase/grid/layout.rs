@@ -55,8 +55,81 @@ pub(super) fn guide_owner_across(
         .map(|(i, _)| i)
 }
 
-// Legal space is not a predicted word length. Resolve this after all label/dot
-// refinements so every crop owner and the overlay receive the same boundary.
+/// A raw region may start at a numeral, well left of the measured separator.
+/// Its left edge then measures the label start, not the word start. If the dot
+/// pass has already assigned these same regions to a track, test the actual
+/// region spans at each row before proposing another column for the same ink.
+fn measured_prefix_owner(
+    guides: &[(ColumnBounds, serde_json::Value)],
+    claimed: &std::collections::HashSet<usize>,
+    words: &[usize],
+    boxes: &[Bounds],
+    height: f32,
+) -> Option<usize> {
+    let mut owners = guides.iter().enumerate().filter(|(index, (column, view))| {
+        if claimed.contains(index) || view["method"] != "dot_track_boundary" {
+            return false;
+        }
+        let Some(ids) = view["word_layout_members"].as_array() else {
+            return false;
+        };
+        if !words
+            .iter()
+            .all(|&i| ids.iter().any(|id| id.as_u64() == Some(i as u64)))
+        {
+            return false;
+        }
+        let adjoining = words
+            .iter()
+            .filter(|&&i| {
+                let b = boxes[i];
+                let line = column.left(b.y());
+                // Fused label/word boxes straddle the separator. Already separate
+                // words may start just to its right. A remote line owns neither.
+                b.l <= line + height && b.r > line + height
+            })
+            .count();
+        adjoining >= 2 && adjoining * 2 > words.len()
+    });
+    let (owner, _) = owners.next()?;
+    owners.next().is_none().then_some(owner)
+}
+
+pub(super) fn measured_gutter_width(
+    column: ColumnBounds,
+    view: &serde_json::Value,
+    anchors: &[Anchor],
+    writing: WritingFrame,
+) -> Option<f32> {
+    if view["row_fit"]["accepted"] != true {
+        return None;
+    }
+    let rows = view["rows"].as_array()?;
+    let mut width = 0.0_f32;
+    for row in rows {
+        let ordinal = row["ordinal"].as_u64()? as u32;
+        let p = serde_json::from_value(row["line"][0].clone()).ok()?;
+        let y = writing.project(&Quad([p; 4])).0[0].1;
+        let mut found = false;
+        for label in anchors.iter().filter(|a| a.ordinal == Some(ordinal)) {
+            let b = label.bounds;
+            let edge = column.left(b.y());
+            if (y - b.y()).abs() <= b.h() * 0.6
+                && (b.r - edge).abs() <= b.h() * 0.5
+            {
+                width = width.max(column.left_limit(b) - b.l + 1.);
+                found = true;
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
+    (width > 0.).then_some(width)
+}
+
+// Resolve available word space after label and dot refinement so crops and the
+// overlay use the same boundary.
 pub(super) fn extend_right_domains(
     guides: &mut [(ColumnBounds, serde_json::Value)],
     photo: &RgbImage,
@@ -269,6 +342,8 @@ pub(super) fn complete(
     writing: WritingFrame,
     proposals: &[(usize, Quad, Frame, Bounds, f32)],
     anchored: bool,
+    letter_prefixes: &[usize],
+    spaced_prefixes: &[usize],
 ) {
     let layout = crate::layout::PageLayout::with_writing(all, writing);
     let boxes: Vec<_> = all
@@ -354,9 +429,9 @@ pub(super) fn complete(
                     && b.t < bottom
             })
         };
-        if let Some(index) =
-            guide_owner_across(guides, &claimed, &words, starts, y, height, pitch, &clear)
-        {
+        let owner = guide_owner_across(guides, &claimed, &words, starts, y, height, pitch, &clear)
+            .or_else(|| measured_prefix_owner(guides, &claimed, &words, &boxes, height));
+        if let Some(index) = owner {
             let view = &mut guides[index].1;
             claimed.insert(index);
             spans.push((top, bottom));
@@ -403,6 +478,14 @@ pub(super) fn complete(
         // first letters away.
         let mut whitespace_evidence = serde_json::Value::Null;
         if guides.is_empty() || !anchored {
+            // Repeated whitespace can be the normal tracking of block capitals.
+            // Two independent, confidently alphabetic prefix reads provide
+            // positive evidence that this group contains leading letters.
+            let letters = letter_prefixes.iter().filter(|i| words.contains(i)).count();
+            let spaced = spaced_prefixes.iter().filter(|i| words.contains(i)).count();
+            if letters >= 2 || (letters >= 1 && spaced >= 2) {
+                continue;
+            }
             let separated: Vec<_> = proposals
                 .iter()
                 .filter(|p| {
@@ -484,6 +567,62 @@ pub(super) fn complete(
             column.intercept = a;
             column.slope = s;
         }
+    }
+    // A block of fused two-digit labels can cluster separately from the
+    // word-only boxes above it. Join the fragments only when the same measured
+    // separator meets the prefix whitespace on independent, nonoverlapping rows.
+    for fragment in (0..guides.len()).rev() {
+        let (_, view) = &guides[fragment];
+        if view["method"] != "estimated_prefix_track" {
+            continue;
+        }
+        let members: Vec<usize> =
+            serde_json::from_value(view["word_layout_members"].clone()).unwrap_or_default();
+        let mut owners = guides.iter().enumerate().filter_map(|(i, (c, measured))| {
+            if measured["method"] != "dot_track_boundary" {
+                return None;
+            }
+            let prior: Vec<usize> =
+                serde_json::from_value(measured["word_layout_members"].clone()).ok()?;
+            if prior.is_empty()
+                || members.iter().any(|&id| {
+                    prior.iter().any(|&j| {
+                        let (a, b) = (boxes[id], boxes[j]);
+                        (a.b.min(b.b) - a.t.max(b.t)) > 0.35 * a.h().min(b.h())
+                    })
+                })
+            {
+                return None;
+            }
+            let aligned: Vec<_> = proposals
+                .iter()
+                .filter_map(|p| {
+                    if !members.contains(&p.0) {
+                        return None;
+                    }
+                    let b = boxes[p.0];
+                    let line = c.left(b.y());
+                    let start = from_crop(band(p.3.r), p.2, writing).l;
+                    let end = from_crop(band(p.3.r + p.4), p.2, writing).l;
+                    let tolerance = 0.2 * b.h();
+                    (start - tolerance <= line && line <= end + tolerance && b.r > line + b.h())
+                        .then_some(p.0)
+                })
+                .collect();
+            let rows = detector_rows(&boxes, &aligned);
+            (rows.len() >= 2 && aligned.len() * 2 > members.len()).then_some((i, prior, aligned))
+        });
+        let Some((owner, mut combined, aligned)) = owners.next() else {
+            continue;
+        };
+        if owners.next().is_some() {
+            continue;
+        }
+        combined.extend_from_slice(&members);
+        guides[owner].0.right = guides[owner].0.right.max(guides[fragment].0.right);
+        guides[owner].1["word_layout_members"] = json!(combined);
+        guides[owner].1["aligned_prefix_fragment"] = json!(aligned);
+        guides.remove(fragment);
     }
     guides.sort_by(|(a, _), (b, _)| {
         a.left((top + bottom) / 2.)
@@ -595,6 +734,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fused_number_and_word_regions_reuse_their_unique_measured_separator() {
+        let guide = |x| {
+            (
+                ColumnBounds {
+                    intercept: x,
+                    slope: 0.,
+                    right: x + 200.,
+                    right_slope: 0.,
+                    top: 0.,
+                    bottom: 200.,
+                },
+                json!({"method":"dot_track_boundary","word_layout_members":[0,1,2]}),
+            )
+        };
+        let boxes = [20., 70., 120.].map(|y| Bounds {
+            l: 55.,
+            r: 210.,
+            t: y,
+            b: y + 24.,
+        });
+        let claims = std::collections::HashSet::new();
+        let select = |guides: &[_], members: &[usize]| {
+            measured_prefix_owner(guides, &claims, members, &boxes, 24.)
+        };
+        assert_eq!(select(&[guide(110.)], &[0, 1, 2]), Some(0));
+        assert_eq!(select(&[guide(0.)], &[0, 1, 2]), None);
+        assert_eq!(select(&[guide(110.), guide(112.)], &[0, 1, 2]), None);
+        assert_eq!(select(&[guide(110.)], &[0]), None);
+    }
+
     /// page-18 prints its numbers 136px from where its words begin, further
     /// than a word height and a gutter, with 125px of blank paper between.
     /// Emptiness is what separates "my word, set further out" from "the next
@@ -676,8 +846,52 @@ mod tests {
             })
             .collect();
         let mut guides = Vec::new();
-        complete(&mut guides, &all, WritingFrame::Local, &[], false);
+        complete(&mut guides, &all, WritingFrame::Local, &[], false, &[], &[]);
         assert!(guides.is_empty());
+    }
+
+    #[test]
+    fn whitespace_between_aligned_capitals_cannot_claim_their_first_letters() {
+        let rows: Vec<_> = (0..12)
+            .map(|i| {
+                Bounds {
+                    l: 50.,
+                    r: 250.,
+                    t: 50. * i as f32,
+                    b: 50. * i as f32 + 30.,
+                }
+                .quad()
+            })
+            .collect();
+        let first = Bounds {
+            l: 0.,
+            r: 18.,
+            t: 0.,
+            b: 30.,
+        };
+        let gaps: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(id, q)| (id, *q, crate::split::frame_of(q), first, 15.))
+            .collect();
+        let estimate = |letters: &[usize], spaced: &[usize]| {
+            let mut guides = Vec::new();
+            complete(
+                &mut guides,
+                &rows,
+                WritingFrame::Local,
+                &gaps,
+                false,
+                letters,
+                spaced,
+            );
+            guides.len()
+        };
+        assert_eq!(estimate(&[], &[]), 1);
+        assert_eq!(estimate(&[0], &[]), 1);
+        assert_eq!(estimate(&[0, 9], &[]), 0);
+        assert_eq!(estimate(&[0], &[2, 3]), 0);
+        assert_eq!(estimate(&[], &[2, 3]), 1);
     }
 
     /// A dot track is evidence of a track, not of labels. A page that read no
@@ -714,7 +928,15 @@ mod tests {
                 },
                 json!({"label_gutter_width":40., "method":"dot_track_boundary", "estimated":false}),
             )];
-            complete(&mut guides, &all, WritingFrame::Local, &[], anchored);
+            complete(
+                &mut guides,
+                &all,
+                WritingFrame::Local,
+                &[],
+                anchored,
+                &[],
+                &[],
+            );
             guides
                 .iter()
                 .filter(|(_, view)| view["estimated"] == json!(true))

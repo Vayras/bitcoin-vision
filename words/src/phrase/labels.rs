@@ -3,6 +3,64 @@ use super::*;
 use crate::numbering::dotted;
 use serde_json::json;
 
+/// Reconsider a standalone numeral when the final, ink-tight crop reads it
+/// clearly. Its own reading cannot establish either its role or the traversal.
+pub(super) fn settled_number_track(
+    scan: &PageScan, writing: WritingFrame,
+) -> Option<(usize, u32, Vec<usize>)> {
+    if !writing.shared() || !scan.numbering.has_held_sequence() { return None; }
+    let kept: Vec<_> = scan.words.iter().enumerate().filter(|(_, w)| !w.stray).collect();
+    if !matches!(kept.len(), 13 | 25) { return None; }
+    let mut result = None;
+    for &(marker, word) in &kept {
+        if word.geometry_owned() || word.number.is_some() { continue; }
+        let Some(Label::Exact(n)) = word.raw.as_ref().and_then(|r| label_of(&r.text)) else { continue };
+        let members: Vec<_> = kept.iter().filter(|(i, _)| *i != marker).map(|(i, _)| *i).collect();
+        let quads: Vec<_> = members.iter().map(|&i| scan.words[i].quad).collect();
+        let layout = crate::layout::PageLayout::with_writing(&quads, writing);
+        if n as usize > members.len() || !layout.complete_word_array() { continue; }
+        let bounds = crate::layout::bounds(&writing.project(&word.quad));
+        let center_y = (bounds[1] + bounds[3]) * 0.5;
+        let mut orders = vec![layout.column_order(), layout.row_order()];
+        orders.dedup();
+        for order in orders {
+            let owner = order[n as usize - 1];
+            let body = layout.observation_bounds(owner);
+            if bounds[2] >= body[0] || !(body[1]..=body[3]).contains(&center_y)
+                || !crate::numbering::label_shape_evidence(&word.quad, false, writing).0 { continue; }
+            let Some(column) = layout.columns.iter().find(|c| c.contains(&owner)) else { continue };
+            let mut aligned = 0;
+            let mut supported = vec![false; order.len()];
+            let mut conflicts = Vec::new();
+            for (slot, &j) in order.iter().enumerate() {
+                let ordinal = slot as u32 + 1;
+                let mut same_track = false;
+                for label in scan.words[members[j]].evidence.labels.iter().filter(|l| !l.ambiguous) {
+                    if label.ordinal == Some(ordinal) {
+                        supported[slot] = true;
+                        if column.contains(&j) && label.origin == "beside" {
+                            let anchor = crate::layout::bounds(&writing.project(&Quad(label.corners)));
+                            same_track |= anchor[0] <= bounds[2] && bounds[0] <= anchor[2];
+                        }
+                    } else if let Some(other) = label.ordinal {
+                        conflicts.push((slot, other));
+                    }
+                }
+                aligned += usize::from(same_track);
+            }
+            // An impossible label sandwiched between two observed ordinals
+            // can be resolved by position. A competing plausible order cannot.
+            if aligned < 2 || supported.iter().filter(|&&ok| ok).count() < crate::numbering::MIN_RUN
+                || conflicts.iter().any(|&(slot, other)| other as usize <= order.len()
+                    || slot == 0 || slot + 1 == order.len() || !supported[slot-1] || !supported[slot+1])
+            { continue; }
+            if result.is_some() { return None; }
+            result = Some((marker, n, order.iter().map(|&j| members[j]).collect()));
+        }
+    }
+    result
+}
+
 /// Specific contradictory observations, using the same zero-based box IDs as fit.
 #[cfg(test)]
 pub(super) fn conflict_detail(observations: &[WordEvidence]) -> Option<String> {
@@ -33,14 +91,30 @@ pub(super) fn conflict_detail(observations: &[WordEvidence]) -> Option<String> {
 }
 
 impl Labelled {
+    /// Independent observations of 1 through 12 or 24 in traversal order
+    /// establish membership even across a large gap in the photograph.
+    pub(super) fn observed_complete_sequence(&self, order: &[usize]) -> bool {
+        matches!(order.len(), 12 | 24) && order.iter().enumerate().all(|(slot, &index)| {
+            let expected = slot as u32 + 1;
+            let labels = &self.observations[index].labels;
+            labels.iter().any(|label| !label.ambiguous && label.ordinal == Some(expected))
+                && labels.iter().all(|label| label.ordinal.is_none_or(|n| n == expected))
+        })
+    }
+
     /// Fit only eligible boxes through the existing sequence threshold. Local
     /// conflicts remain diagnostics below that threshold, not a new repair veto.
     pub fn numbering(&self, columns: &[usize], rows: &[usize]) -> Numbering {
-        let given: Vec<_> = self
+        let mut given: Vec<_> = self
             .evidence
             .iter()
             .map(|e| e.map(Evidence::label))
             .collect();
+        if let Some(order) = [columns, rows].into_iter().find(|order| self.observed_complete_sequence(order)) {
+            for (slot, &i) in order.iter().enumerate() {
+                given[i] = Some(Label::Exact(slot as u32 + 1));
+            }
+        }
         // A box whose own label reads as two numbers is a misread: it takes
         // neither, nor a number fit filled in for it, and the run stands.
         let competing = self.observations.iter().enumerate().filter_map(|(i, o)| {
@@ -371,7 +445,97 @@ pub(super) fn label_evidence_in(
             });
         }
     }
+    exclude_number_fragments(boxes, writing, &mut out);
     out
+}
+
+/// A detector may return just the cap of a handwritten numeral. Two
+/// attached numerals bracket its position only if the writing to their
+/// right also supplies a distinct word on each intervening row.
+fn exclude_number_fragments(boxes: &[Candidate], writing: WritingFrame, out: &mut Labelled) {
+    if !writing.shared() {
+        return;
+    }
+    let rect = |q: &Quad| crate::layout::bounds(&writing.project(q));
+    let bounds: Vec<_> = boxes.iter().map(|b| rect(b.quad)).collect();
+    let cy = |b: [f32; 4]| (b[1] + b[3]) * 0.5;
+    let mut anchors = Vec::new();
+    for (i, observation) in out
+        .observations
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| !o.conflict)
+    {
+        for mark in observation
+            .labels
+            .iter()
+            .filter(|l| l.origin == "beside" && !l.ambiguous)
+        {
+            if let Some(n @ 1..=24) = mark.ordinal {
+                anchors.push((n, rect(&Quad(mark.corners)), bounds[i]));
+            }
+        }
+    }
+    for &(first, a, word_a) in &anchors {
+        for &(last, b, word_b) in &anchors {
+            if last <= first + 1 {
+                continue;
+            }
+            let rows = (last - first) as usize;
+            let pitch = (cy(b) - cy(a)) / rows as f32;
+            if pitch <= (a[3] - a[1]).max(b[3] - b[1]) || (a[2] - b[2]).abs() > pitch {
+                continue;
+            }
+            let between = |start: f32, end: f32, t: f32| start + (end - start) * t;
+            let mut fragments = Vec::new();
+            for j in 1..rows {
+                let t = j as f32 / rows as f32;
+                let y = between(cy(a), cy(b), t);
+                let right = between(a[2], b[2], t);
+                let word_left = between(word_a[0], word_b[0], t);
+                let word_y = between(cy(word_a), cy(word_b), t);
+                // Follow the independently located word starts. A blank row,
+                // a second possible owner, or a closed gutter breaks the fit.
+                let mut words = bounds.iter().filter(|w| {
+                    w[0] > right
+                        && (w[0] - word_left).abs() < 0.5 * pitch
+                        && (cy(**w) - word_y).abs() < 0.38 * pitch
+                        && w[2] - w[0] >= pitch
+                });
+                let Some(word) = words.next() else {
+                    fragments.clear();
+                    break;
+                };
+                if words.next().is_some() {
+                    fragments.clear();
+                    break;
+                }
+                let left = between(a[0], b[0], t);
+                let h = between(a[3] - a[1], b[3] - b[1], t);
+                for (i, &r) in bounds.iter().enumerate() {
+                    if !out.label_box[i]
+                        && out.evidence[i].is_none()
+                        && r[0] >= left - h * 0.15
+                        && r[2] <= right + h * 0.15
+                        && r[3] - r[1] <= h
+                        && (cy(r) - y).abs() <= pitch * 0.30
+                        && word[0] - r[2] > 0.35 * pitch
+                    {
+                        fragments.push(i);
+                    }
+                }
+            }
+            for i in fragments {
+                out.label_box[i] = true;
+                DecisionTrace::push(&mut out.observations[i].decisions, || {
+                    json!({
+                        "rule":"bracketed_number_fragment", "bounding_ordinals":[first,last],
+                        "label_bounds":[a,b], "pitch":pitch
+                    })
+                });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
