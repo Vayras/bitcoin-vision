@@ -37,6 +37,7 @@ pub(super) mod letter_dots;
 mod recovery;
 mod retention;
 pub(super) use retention::paper_companions;
+mod row_entries;
 mod rows;
 pub(super) mod ruling;
 mod stroke_box;
@@ -406,6 +407,16 @@ impl ColumnBounds {
     fn left(self, y: f32) -> f32 {
         self.intercept + self.slope * y
     }
+    /// The writing row beside a mark in this column's label gutter.
+    fn label_row(self, mark: Bounds, width: f32, rows: &[f32], pitch: f32) -> Option<usize> {
+        let y = mark.y();
+        let edge = self.left(y);
+        if !(edge - width..=edge).contains(&((mark.l + mark.r) * 0.5)) {
+            return None;
+        }
+        let row = (0..rows.len()).min_by(|&a, &b| (rows[a] - y).abs().total_cmp(&(rows[b] - y).abs()))?;
+        ((rows[row] - y).abs() <= 0.5 * pitch).then_some(row)
+    }
     fn right_at(self, y: f32) -> f32 {
         self.right + self.right_slope * y
     }
@@ -445,6 +456,9 @@ pub(super) struct Grid {
     row_support: Vec<Vec<Option<retention::Cell>>>,
     // Exact assembled extents, not invented grid cells or ordinal positions.
     compact_words: Vec<Quad>,
+    // A detector region that contains two locally numbered entries on one row.
+    // Keep the original source and transport each child through normal partitioning.
+    row_entries: Vec<(Quad, [Quad; 4])>,
     measured_rows: Vec<numbered_ink::MeasuredRow>,
     numbered_fields: Vec<(u32, Bounds)>,
     occupied_list_top: Option<(f32, f32)>,
@@ -1621,6 +1635,9 @@ pub(super) fn build(
     // Display anchors include dimmer standalone reads. Multiple aligned
     // numerals establish the rail before any isolated letter is tested.
     let standalone_columns = fit(&display_anchors);
+    if standalone_columns.is_empty() {
+        grid.find_row_entries(photo, ordinary, &anchors, writing, budget, progress, &mut recognise)?;
+    }
     schedule(&mut proposals, &anchors, writing);
     DecisionTrace::push(&mut grid.decisions, || {
         json!({"rule":"grid_prefix_schedule","status":"evaluated",

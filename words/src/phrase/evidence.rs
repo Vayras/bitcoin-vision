@@ -86,11 +86,14 @@ pub struct WordEvidence {
 }
 
 impl WordEvidence {
-    /// A held ordinal can vote on traversal only if it was independently read.
-    pub(super) fn observed_number(&self, held: Option<u32>) -> Option<u32> {
-        held.filter(|&n| {
-            !self.conflict && self.labels.iter().any(|l| !l.ambiguous && l.ordinal == Some(n))
-        })
+    /// An inferred grid position cannot confirm or veto a photographed numeral.
+    pub(super) fn observed_number(&self) -> Option<u32> {
+        if self.conflict {
+            return None;
+        }
+        let mut reads = self.labels.iter().filter(|l| !l.ambiguous).filter_map(|l| l.ordinal);
+        let n = reads.next()?;
+        ((1..=24).contains(&n) && reads.all(|other| other == n)).then_some(n)
     }
 
     /// The whole crop and the isolated prefix independently identified the same

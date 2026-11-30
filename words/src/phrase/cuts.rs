@@ -588,6 +588,38 @@ fn confidence_accepts(p: &mut Prepared, after: &Past) -> bool {
     accepted
 }
 
+// The whole reader may mistake a numeral for a letter while reading the
+// following word consistently. Require an independently read, delimited
+// numeral on the other side of the measured gap before trying the word alone.
+fn suffix_after_isolated_label<'a>(whole: &'a str, token: &str) -> Option<&'a str> {
+    let token = token.trim();
+    if !token.ends_with([')', ']', ':']) || !matches!(label_of(token), Some(Label::Exact(1..=24))) {
+        return None;
+    }
+    let (head, rest) = whole.trim().split_once(char::is_whitespace)?;
+    let word = rest.trim();
+    (label_of(head) == Some(Label::Shaped) && !word.is_empty() && word.chars().all(char::is_alphabetic))
+        .then_some(word)
+}
+
+/// Both the labelled line and its word-only crop contained the same initial
+/// letters. A later crop that reads only the tail has lost that evidence.
+pub(super) fn loses_repeated_start(word: &WordBox, reread: Option<&LineRead>) -> bool {
+    let (Some(original), Some(before), Some(after)) = (&word.evidence.original, &word.raw, reread)
+    else {
+        return false;
+    };
+    let (before, after) = (before.text.trim(), after.text.trim());
+    if after.is_empty() || after.len() >= before.len()
+        || !before.get(before.len() - after.len()..).is_some_and(|s| s.eq_ignore_ascii_case(after))
+    {
+        return false;
+    }
+    verified_word_start(word).is_some() || word.label.as_deref()
+        .and_then(|token| suffix_after_isolated_label(&original.raw.text, token))
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(before))
+}
+
 /// A corroborated dotted label plus a literal whole word in the suffix is
 /// stronger cut evidence than classifier confidence on a label-bearing crop.
 /// Exact words already present in the whole or cleaned remainder must survive.
@@ -973,6 +1005,22 @@ pub(super) fn apply(
         } else {
             skipped(p, "no_gap");
         }
+    } else if let Some(cut) = p.cut
+        && let Some(suffix) = p.token.as_ref().and_then(|t| suffix_after_isolated_label(&read.text, &t.text))
+    {
+        // A page may have a reliable numbering sequence while this observation
+        // has no assigned ordinal. Both sides of its own gap still identify the word.
+        let after = read_past(p, cut)?;
+        let accepted = suffix.eq_ignore_ascii_case(after.read.text.trim())
+            && near(suffix, "isolated_label_suffix", &mut p.decisions);
+        DecisionTrace::push(&mut p.decisions, || json!({
+            "rule":"isolated_label_suffix","cut_x":cut,"whole_literal":read.text,
+            "cut_literal":after.read.text,"accepted":accepted
+        }));
+        if accepted {
+            owned.original = Some(p.adopt(cut, after, margin));
+            narrowed_box = true;
+        }
     } else {
         skipped(
             p,
@@ -1328,6 +1376,65 @@ mod tests {
             }),
             decisions: Some(DecisionTrace::default()),
         }
+    }
+
+    #[test]
+    fn a_misread_numeral_can_release_only_the_independently_repeated_word() {
+        for (whole, token, suffix, held, expected) in [
+            ("g brich", "9)", "brich", false, true),
+            ("g brich", "9)", "brich", true, true),
+            ("g brich", "9)", "brick", true, false),
+            ("g brich", "g)", "brich", true, false),
+            ("5 brich", "9)", "brich", true, false),
+            ("green brick", "9)", "brick", false, false),
+        ] {
+            let mut p = prepared(whole, Some(token));
+            let mut owned = WordEvidence::default();
+            let (adopted, stray) = apply(
+                &mut p,
+                &mut owned,
+                None,
+                held,
+                false,
+                None,
+                true,
+                0.,
+                |_| unreachable!(),
+                |p, cut| {
+                    let crop = image::imageops::crop_imm(
+                        &p.crop, cut, 0, p.crop.width() - cut, p.crop.height(),
+                    );
+                    Ok(Past {
+                        crop: crop.to_image(),
+                        ranked: p.ranked.clone(),
+                        read: LineRead { text: suffix.into(), confidence: 0.9 },
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(adopted, expected, "{whole}/{token}/{suffix}");
+            assert_eq!(p.read.unwrap().text, if expected { suffix } else { whole });
+            assert!(!stray);
+        }
+    }
+
+    #[test]
+    fn a_shorter_reread_must_have_lost_the_same_letters_seen_in_both_crops() {
+        let read = |s: &str| LineRead { text: s.into(), confidence: 0.9 };
+        let mut word = WordBox::read_at(Quad([(0., 0.); 4]));
+        word.label = Some("6)".into());
+        word.raw = Some(read("brrick"));
+        word.evidence.original = Some(OriginalRead {
+            quad: word.quad,
+            crop: word.crop.clone(),
+            raw: read("g brrick"),
+        });
+        assert!(loses_repeated_start(&word, Some(&read("rrick"))));
+        for literal in ["brrick", "brick", "brric", ""] {
+            assert!(!loses_repeated_start(&word, Some(&read(literal))));
+        }
+        word.evidence.original.as_mut().unwrap().raw = read("g brick");
+        assert!(!loses_repeated_start(&word, Some(&read("rrick"))));
     }
 
     #[test]

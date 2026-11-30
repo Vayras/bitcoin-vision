@@ -1,6 +1,7 @@
 //! Reconcile sparse numbered-label rows with the observed word/dot rows.
 //! A terminal pair's local pitch must not override distinct rows farther away.
 use super::*;
+use crate::phrase::{InitialOrder, order_support};
 
 /// Where a guide's own numbered rows put its list, with half a row's pitch
 /// of tolerance at each end. None when the guide carries no such rows.
@@ -565,11 +566,14 @@ pub(super) fn reconcile(
     let counts: Vec<_> = observed.iter().map(Vec::len).collect();
     let total: usize = counts.iter().sum();
     let accepted = selected.is_some();
+    let across = accepted && numbered_across(guides, &observed, anchors);
+    let column_count = guides.len();
     for (column, ((bounds, view), rows)) in guides.iter_mut().zip(observed).enumerate() {
         let previous = view["rows"].clone();
         let diagnostic = json!({"rule":"grid_row_reconciliation","status":"evaluated",
             "accepted":accepted,"column":column,"observed_rows":rows,
             "column_counts":counts,"total_cells":total,"allowed_totals":[12,24],
+            "numbered_across":across,
             "previous_rows":previous,"all_observed_rows":original[column],"extra_ocr_calls":0,
             "reason":if numbering_restored {"complete_numbered_rows_with_word_ink"} else if accepted {"observed_word_and_dot_rows"} else {"layout_count_unresolved"}});
         DecisionTrace::push(trace, || diagnostic.clone());
@@ -584,7 +588,12 @@ pub(super) fn reconcile(
             let y = observation["y"].as_f64().unwrap() as f32;
             let q = writing.unproject(&Quad([(bounds.left(y),y),(bounds.right,y),
                                              (bounds.right,y),(bounds.left(y),y)]));
-            json!({"line":[q.0[0],q.0[1]],"ordinal":column*counts[column]+row+1,
+            let ordinal = if across {
+                row * column_count + column + 1
+            } else {
+                column * counts[column] + row + 1
+            };
+            json!({"line":[q.0[0],q.0[1]],"ordinal":ordinal,
                 "ordinal_inferred":true,"observed_label":false,
                 "method":"observed_word_and_dot_rows",
                 "source_observations":observation["source_observations"],"dots":observation["dots"]})
@@ -597,7 +606,47 @@ fn y(row: &serde_json::Value) -> f32 {
     row["y"].as_f64().unwrap() as f32
 }
 
-/// Fit complete column-major layouts, preserving every dot-supported row.
+/// On a complete rectangular grid the same fields admit two numbering schemes.
+/// Locate the actual numerals before assigning an ordinal to any unlabeled field.
+fn numbered_across(
+    guides: &[(ColumnBounds, serde_json::Value)],
+    observed: &[Vec<serde_json::Value>],
+    anchors: &[Anchor],
+) -> bool {
+    let columns = guides.len();
+    if columns <= 1 {
+        return false;
+    }
+    let rows = observed[0].len();
+    let fields: Vec<_> = guides.iter().zip(observed)
+        .map(|((guide, view), cells)| {
+            let centers: Vec<_> = cells.iter().map(y).collect();
+            let pitch = median(centers.windows(2).map(|p| p[1] - p[0]).collect());
+            let width = view["label_gutter_width"].as_f64().unwrap_or(0.) as f32;
+            (guide, width, centers, pitch)
+        })
+        .collect();
+    let mut digits = vec![std::collections::BTreeSet::new(); columns * rows];
+    for mark in anchors {
+        let Some(n) = mark.ordinal.filter(|&n| (1..=digits.len() as u32).contains(&n)) else {
+            continue;
+        };
+        let mut owners = fields.iter().enumerate().filter_map(|(c, (guide, width, centers, pitch))| {
+            guide.label_row(mark.bounds, *width, centers, *pitch).map(|r| c * rows + r)
+        });
+        if let Some(cell) = owners.next() && owners.next().is_none() {
+            digits[cell].insert(n);
+        }
+    }
+    let numbers: Vec<_> = digits.iter()
+        .map(|found| found.first().copied().filter(|_| found.len() == 1))
+        .collect();
+    let down: Vec<_> = (0..numbers.len()).collect();
+    let across: Vec<_> = (0..rows).flat_map(|r| (0..columns).map(move |c| c * rows + r)).collect();
+    order_support::order_from_slots(&down, &across, &numbers) == Some(InitialOrder::Rows)
+}
+
+/// Fit complete rectangular layouts, preserving every dot-supported row.
 /// Compare contiguous row windows by spacing smoothness, not word recognition.
 /// A heading can be outside a list; an internal observed row cannot be skipped.
 fn select_layout(rows: &[Vec<serde_json::Value>]) -> Option<Vec<std::ops::Range<usize>>> {
@@ -654,6 +703,26 @@ mod tests {
 
     fn row(y: f32, ordinal: u32) -> serde_json::Value {
         json!({"line":[[10., y],[40., y]],"ordinal":ordinal,"observed_label":false})
+    }
+
+    #[test]
+    fn measured_gutter_digits_choose_the_grid_numbering() {
+        let guides: Vec<_> = [20., 120., 220.].into_iter().map(|left| {
+            (ColumnBounds {
+                intercept: left, slope: 0., right: left + 85., right_slope: 0.,
+                top: 0., bottom: 80.,
+            }, json!({"label_gutter_width": 15.}))
+        }).collect();
+        let observed = vec![[10., 30., 50., 70.].map(|y| json!({"y":y})).to_vec(); 3];
+        let mark = |x: f32, y: f32, n| Anchor {
+            source: 0, bounds: Bounds { l:x-2., r:x+2., t:y-3., b:y+3. },
+            ordinal: Some(n), literal: n.to_string(), confidence: 1., split: None,
+        };
+        assert!(numbered_across(&guides, &observed, &[mark(12., 30., 4), mark(12., 50., 7)]));
+        // A second read of the same mark, or a numeral in the writing area,
+        // cannot substitute for a second independently labelled cell.
+        assert!(!numbered_across(&guides, &observed,
+            &[mark(12., 30., 4), mark(12., 30., 4), mark(35., 50., 7)]));
     }
 
     #[test]

@@ -13,6 +13,11 @@ impl Grid {
         if let Some(word) = self.adjacent_recovery(q) {
             return vec![*q, word];
         }
+        if self.columns.is_empty()
+            && let Some((_, parts)) = self.row_entries.iter().find(|(parent, _)| parent == q)
+        {
+            return parts.to_vec();
+        }
         let b = Bounds::of(&writing.project(q));
         let pieces: Vec<_> = self
             .columns

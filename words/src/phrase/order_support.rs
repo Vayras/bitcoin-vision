@@ -72,6 +72,27 @@ impl PageScan {
     }
 }
 
+/// Compare the two physical walks against absolute labels on a complete array.
+/// Two distinguishing matches are needed so one misread cannot choose the walk.
+pub(super) fn order_from_slots(
+    columns: &[usize],
+    rows: &[usize],
+    numbers: &[Option<u32>],
+) -> Option<InitialOrder> {
+    let matches = |walk: &[usize]| {
+        walk.iter().enumerate().filter(|&(slot, &i)| numbers[i] == Some(slot as u32 + 1)).count()
+    };
+    let down = matches(columns);
+    let across = matches(rows);
+    if across >= down + 2 {
+        Some(InitialOrder::Rows)
+    } else if down >= across + 2 {
+        Some(InitialOrder::Columns)
+    } else {
+        None
+    }
+}
+
 // Deliberately no checksum or word-confidence parameters: neither is layout.
 pub(super) fn decide(
     columns: &[usize],
@@ -89,6 +110,14 @@ pub(super) fn decide(
             Ordering::Less => return (InitialOrder::Columns, false, "held_numbers"),
             Ordering::Greater => return (InitialOrder::Rows, false, "held_numbers"),
             Ordering::Equal => {}
+        }
+        // Two labels in the same column can increase in both walks, but only
+        // one walk puts them in their printed slots (e.g. 4 and 7 in a 3×4 grid).
+        if matches!(columns.len(), 12 | 15 | 18 | 21 | 24)
+            && columns.len() == support.columns * support.rows
+            && let Some(order) = order_from_slots(columns, rows, numbers)
+        {
+            return (order, false, "observed_number_slots");
         }
     }
     if let Some(order) = support.preferred() {
@@ -189,5 +218,18 @@ mod tests {
             assert_eq!(review, columns.abs_diff(rows) <= 1);
             assert_eq!(order, support.preferred().unwrap_or(InitialOrder::Columns));
         }
+    }
+
+    #[test]
+    fn two_numbered_slots_on_one_margin_distinguish_a_complete_grid() {
+        let columns: Vec<_> = (0..12).collect();
+        let rows = [0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11];
+        let support = OrderSupport { columns: 3, rows: 4 };
+        let mut labels = [None; 12];
+        labels[1] = Some(4);
+        assert_eq!(decide(&columns, &rows, Some(&labels), &support).0, InitialOrder::Columns);
+        labels[2] = Some(7);
+        assert_eq!(decide(&columns, &rows, Some(&labels), &support),
+            (InitialOrder::Rows, false, "observed_number_slots"));
     }
 }

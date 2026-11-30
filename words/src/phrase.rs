@@ -448,7 +448,7 @@ impl PageScan {
         let observed = self.numbered().then(|| {
             self.words
                 .iter()
-                .map(|w| w.evidence.observed_number(w.number))
+                .map(|w| w.evidence.observed_number())
                 .collect::<Vec<_>>()
         });
         let (order, requires_review, basis) = order_support::decide(
@@ -2151,6 +2151,18 @@ fn read_words_inner(
                 &reader.calibration.policy(),
             )
             .map_err(|e| format!("final box selection: {e}"))?;
+            if word.verdict() == Verdict::Accept
+                && selection.verdict() == Verdict::Uncertain
+                && word.pick() != Some(selection.word())
+                && cuts::loses_repeated_start(word, p.read.as_ref())
+            {
+                DecisionTrace::push(&mut word.evidence.decisions, || serde_json::json!({
+                    "rule":"retain_repeated_word_start", "retained_quad":word.quad.0,
+                    "proposed_quad":tight.0, "retained_read":word.raw.as_ref().map(|r| &r.text),
+                    "proposed_read":p.read.as_ref().map(|r| &r.text),
+                }));
+                continue;
+            }
             word.quad = p.quad;
             word.crop = p.crop;
             word.ranked = p.ranked;
@@ -2435,6 +2447,8 @@ mod tests {
         // Transpose two rows. Only actual, unambiguous observations may vote.
         scan.words[2].row_rank = 3;
         scan.words[3].row_rank = 2;
+        // A conflicting position estimated by a grid cannot erase the actual numeral.
+        scan.words[2].number = Some(8);
         assert_eq!(scan.initial_traversal().basis, "held_numbers");
         scan.words[2].evidence.labels[0].ambiguous = true;
         assert_eq!(scan.initial_traversal().basis, "longest_dimension_first");

@@ -137,18 +137,7 @@ impl Grid {
                 let mut supports = Vec::new();
                 let mut offsets = Vec::new();
                 let mut observe = |b: Bounds, ordinal: Option<u32>| {
-                    let x = (b.l + b.r) / 2.;
-                    if x < c.left(b.y()) - width || x > c.left(b.y()) {
-                        return;
-                    }
-                    let row = (0..rows.len())
-                        .min_by(|&a, &d| {
-                            (rows[a] - b.y()).abs().total_cmp(&(rows[d] - b.y()).abs())
-                        })
-                        .unwrap();
-                    if (rows[row] - b.y()).abs() > 0.5 * pitch {
-                        return;
-                    }
+                    let Some(row) = c.label_row(b, width, rows, pitch) else { return };
                     supports.push(row);
                     if let Some(n) = ordinal {
                         offsets.push(n as i64 - row as i64);
