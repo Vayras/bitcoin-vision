@@ -2,7 +2,7 @@
 //! Identify its owner by the band of letters it connects to on either side.
 use super::super::{ink_width::label_components, stroke_box};
 use super::{
-    Bounds, Patch, Profile, Quad, Sides, WritingFrame, handwriting::PageInk, line_directions,
+    Bounds, Patch, Profile, Quad, RuledPage, Sides, WritingFrame, handwriting::PageInk,
     measure_ruling, strongest,
 };
 use image::RgbImage;
@@ -543,32 +543,23 @@ fn fit(
     (result != q).then_some(result)
 }
 
-pub(in crate::phrase) fn recover(
-    photo: &RgbImage,
+pub(super) fn recover(
+    page: &RuledPage<'_>,
     writing: WritingFrame,
-    words: &[Quad],
     permits: impl Fn(usize, Quad) -> bool,
 ) -> Vec<Quad> {
-    let Some(height) = super::word_height(writing, words) else {
-        return words.to_vec();
-    };
-    let Some(model) = PageInk::measure(photo, words, height) else {
-        return words.to_vec();
-    };
+    let words = page.words;
+    let height = page.height;
     let angle = writing.angle_or(0.);
-    let profiles: Vec<_> = line_directions(photo, words, height, angle)
-        .into_iter()
-        .map(|(v, _)| Profile::new(v, height))
-        .collect();
     let (y, x) = (-angle.to_radians()).sin_cos();
-    let read = |i: usize| Plane::read(photo, words[i], height, &model, &profiles);
+    let read = |i: usize| Plane::read(page.photo, words[i], height, &page.pen, &page.profiles);
     let mut remaining = 8 * crate::read_budget::MAX_READ_PIXELS as usize;
     let mut fields = Vec::with_capacity(words.len());
     for (i, &q) in words.iter().enumerate() {
         let Some(sides) = Sides::new(q) else {
             return words.to_vec();
         };
-        let measured = model.reliable(i).then(|| read(i)).flatten();
+        let measured = page.pen.reliable(i).then(|| read(i)).flatten();
         let band = measured
             .as_ref()
             .and_then(|p| Band::measure(p, &sides, Axis { x, y }));

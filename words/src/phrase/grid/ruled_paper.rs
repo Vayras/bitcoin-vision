@@ -7,7 +7,6 @@ use imageproc::hough;
 mod handwriting;
 mod tangents;
 mod word_body;
-pub(in crate::phrase) use word_body::recover as recover_letter_tips;
 
 type Offset = (i32, i32);
 type Colour = [u8; 3];
@@ -531,11 +530,8 @@ struct RuledPage<'a> {
 impl<'a> RuledPage<'a> {
     fn measure(photo: &'a RgbImage, writing: WritingFrame, words: &'a [Quad]) -> Option<Self> {
         let height = word_height(writing, words)?;
-        let directions = line_directions(photo, words, height, writing.angle_or(0.));
-        if directions.is_empty() {
-            return None;
-        }
         let pen = handwriting::PageInk::measure(photo, words, height)?;
+        let directions = line_directions(photo, words, height, writing.angle_or(0.));
         let profiles = directions
             .iter()
             .map(|&(a, _)| Profile::new(a, height))
@@ -629,17 +625,33 @@ impl<'a> RuledPage<'a> {
     }
 }
 
-/// Measure the word again after recovering its pen tips. That recovery can
-/// expose a new part of a letter or remove a pen mark from the neighboring row.
-pub(in crate::phrase) fn fit_final_words(
+/// The pen and ruling belong to a particular set of word boxes. Both fits
+/// can share the measurement until a recovered stroke changes that set.
+pub(in crate::phrase) fn fit_reader_boxes(
     photo: &RgbImage,
     writing: WritingFrame,
     words: &[Quad],
     permits: impl Fn(usize, Quad) -> bool,
-) -> Vec<Quad> {
+) -> (Vec<Quad>, Vec<Quad>) {
     let Some(page) = RuledPage::measure(photo, writing, words) else {
-        return words.to_vec();
+        return (words.to_vec(), words.to_vec());
     };
+    let tips = word_body::recover(&page, writing, &permits);
+    let crops = if tips == words {
+        fit_final_words(&page, permits)
+    } else if let Some(changed) = RuledPage::measure(photo, writing, &tips) {
+        fit_final_words(&changed, permits)
+    } else {
+        tips.clone()
+    };
+    (tips, crops)
+}
+
+fn fit_final_words(page: &RuledPage<'_>, permits: impl Fn(usize, Quad) -> bool) -> Vec<Quad> {
+    let words = page.words;
+    if page.profiles.is_empty() {
+        return words.to_vec();
+    }
     let reach = (0.18 * page.height).min(12.);
     let fit_word = |i, r| page.fit_word(i, r, |q| permits(i, q));
     let proposals: Vec<_> = words
@@ -875,6 +887,8 @@ mod tests {
             .map(|(x, y)| Quad([(x, y), (x + 130., y), (x + 130., y + 44.), (x, y + 44.)]));
         let writing = WritingFrame::Page(crate::page_frame::test_direction(0.));
         assert!(line_directions(&photo, &words, 44., 0.).is_empty());
-        assert_eq!(fit_final_words(&photo, writing, &words, |_, _| true), words);
+        let (tips, crops) = fit_reader_boxes(&photo, writing, &words, |_, _| true);
+        assert_eq!(tips, words);
+        assert_eq!(crops, words);
     }
 }

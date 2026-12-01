@@ -267,8 +267,7 @@ pub(super) fn fit(
             }
         })
         .collect();
-    let tips = grid::ruled_paper::recover_letter_tips(photo, writing, &dotted, permits);
-    let crops = grid::ruled_paper::fit_final_words(photo, writing, &tips, permits);
+    let (tips, crops) = grid::ruled_paper::fit_reader_boxes(photo, writing, &dotted, permits);
     for (i, &index) in kept.iter().enumerate() {
         let word = &mut words[index];
         record(word, "trim_measured_form_ink", boxes[i], form[i]);

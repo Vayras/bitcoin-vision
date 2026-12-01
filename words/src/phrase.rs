@@ -1610,9 +1610,10 @@ fn read_words_inner(
     }
     scoped_reader.grid = label_grid;
     let reader = &scoped_reader;
+    let traversal = crate::repair::Traversal::for_recogniser(recogniser.map(Recogniser::preparation));
     progress.reading();
     let mut prepared = input.prepare_reserved_with(
-        crate::repair::Traversal::for_recogniser(recogniser.map(Recogniser::preparation)),
+        traversal,
         budget,
         &progress,
         |quad| {
@@ -2127,12 +2128,17 @@ fn read_words_inner(
     let reader_boxes = crop_fit::fit(
         photo, reader, &mut scan.words, &kept, &word_boxes, &measured, &measured_joins,
     );
-    for (index, tight) in kept.into_iter().zip(reader_boxes) {
-        let word = &mut scan.words[index];
-        if tight != word.quad {
-            let p = prepare_frame_in(
+    let changed: Vec<_> = kept
+        .into_iter()
+        .zip(reader_boxes)
+        .filter(|(i, q)| scan.words[*i].quad != *q)
+        .collect();
+    traversal.read_changes(
+        &changed,
+        |tight| {
+            prepare_frame_in(
                 photo,
-                &tight,
+                tight,
                 |crop| reader.model.read(crop),
                 recogniser.map(|r| move |crop: &GrayImage| r.read(crop)),
                 0.,
@@ -2142,7 +2148,10 @@ fn read_words_inner(
                 reader.writing,
                 None,
                 None,
-            )?;
+            )
+        },
+        |index, tight, p| {
+            let word = &mut scan.words[index];
             let selection = select(
                 p.read.as_ref().map(|r| r.text.as_str()),
                 None,
@@ -2160,7 +2169,7 @@ fn read_words_inner(
                     "proposed_quad":tight.0, "retained_read":word.raw.as_ref().map(|r| &r.text),
                     "proposed_read":p.read.as_ref().map(|r| &r.text),
                 }));
-                continue;
+                return Ok(());
             }
             word.quad = p.quad;
             word.crop = p.crop;
@@ -2170,9 +2179,10 @@ fn read_words_inner(
             word.selection = Some(selection);
             word.evidence.matching = None;
             DecisionTrace::append(&mut word.evidence.decisions, p.decisions);
-            progress.read_word(index, &word);
-        }
-    }
+            progress.read_word(index, word);
+            Ok(())
+        },
+    )?;
     for i in crate::region::outside_photographed_page(photo, &scan.words, reader.writing) {
         let word = &mut scan.words[i];
         word.apart = true;
