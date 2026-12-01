@@ -3,7 +3,6 @@ package com.bitcoinvision.example
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import uniffi.bitcoin_vision_mobile.InitialOrder
 import uniffi.bitcoin_vision_mobile.PhraseScan
 
 enum class NewSeedStage { Idle, Writing, Camera, Reading, Review, Verified }
@@ -20,20 +19,13 @@ internal class BackupReading(
         fun from(scan: PhraseScan): BackupReading {
             fun words(indices: List<UInt>): List<String> = indices
                 .map { scan.words[it.toInt()] }.filterNot { it.stray }.map { it.read }
-            val orders = mutableMapOf(Order.COLUMNS to words(scan.columns), Order.ROWS to words(scan.rows))
-            if (scan.numbering is uniffi.bitcoin_vision_mobile.Numbering.Held) orders[Order.NUMBERS] = words(scan.numbered)
-            val initial = when (scan.initialOrder) {
-                InitialOrder.COLUMNS -> Order.COLUMNS
-                InitialOrder.ROWS -> Order.ROWS
-                InitialOrder.NUMBERS -> Order.NUMBERS
-            }
+            val orders = mapOf(Order.COLUMNS to words(scan.columns), Order.ROWS to words(scan.rows))
             fun entries(indices: List<UInt>) = indices.filterNot { scan.words[it.toInt()].stray }.map {
                 val source = scan.words[it.toInt()].reviewSource()
                 Entry(it.toInt(), source.read, source, false, source.number)
             }
-            val entries = mutableMapOf(Order.COLUMNS to entries(scan.columns), Order.ROWS to entries(scan.rows))
-            if (Order.NUMBERS in orders) entries[Order.NUMBERS] = entries(scan.numbered)
-            return BackupReading(orders, initial, scan.orderRequiresReview, entries,
+            val entries = mapOf(Order.COLUMNS to entries(scan.columns), Order.ROWS to entries(scan.rows))
+            return BackupReading(orders, scan.readingOrder, scan.orderRequiresReview, entries,
                 PhotoFrame(scan.width.toInt(), scan.height.toInt()))
         }
     }

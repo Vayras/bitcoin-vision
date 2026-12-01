@@ -107,7 +107,7 @@ final class NewSeedBackupTests: XCTestCase {
         flow.start(words: words)
         flow.finish(token: processing(flow), result: reading(Array(words.reversed())))
         XCTAssertEqual(.review, flow.stage)
-        flow.chooseOrder(value: .numbers) // not supplied by this scan
+        XCTAssertEqual(Set(flow.availableOrders), [.columns, .rows])
         XCTAssertNil(flow.consumeVerified())
         flow.chooseOrder(value: .rows)
         XCTAssertEqual(words, flow.consumeVerified())

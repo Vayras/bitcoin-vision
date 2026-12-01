@@ -298,30 +298,23 @@ class PhraseDraftTest {
     }
 
     @Test
-    fun a_numbered_page_reads_by_number_and_a_missing_number_is_placed_and_named() {
+    fun missing_or_scrambled_labels_never_move_a_word() {
         // a, b, c, d on the page; the numbers beside them 2, none, 1, 4, so 3 is missing
         val d = PhraseDraft(
             listOf(source("a", number = 2), source("b"), source("c", number = 1), source("d", number = 4)),
             columns = listOf(0, 1, 2, 3),
             rows = listOf(0, 1, 2, 3),
-            order = Order.NUMBERS,
-            byNumber = listOf(2, 0, 3, 1),
+            order = Order.COLUMNS,
             numbers = Numbers.Held(4, listOf(3), emptyList(), 0),
         )
         assertTrue(d.numbered)
-        assertEquals(listOf("c", "a", "d", "b"), d.words)
-        // word 3 belongs before d, the first word numbered higher
-        assertEquals(mapOf(2 to 3), d.missingAt())
+        assertEquals(listOf("a", "b", "c", "d"), d.words)
+        assertTrue(d.missingAt().isEmpty())
         assertEquals("4 words: word 3 was not found", phraseStatus(4, false, d.numbers))
         val filled = d.insert(2, "x")
-        assertEquals(listOf("c", "a", "x", "d", "b"), filled.words)
-        // the same words down columns, the numbers still on them, and
-        // no place to say where 3 would go
-        assertEquals(listOf("a", "b", "c", "d"), d.reorder(Order.COLUMNS).words)
-        assertTrue(d.reorder(Order.COLUMNS).missingAt().isEmpty())
-        // an unnumbered page has no numbered order to speak of
+        assertEquals(listOf("a", "b", "x", "c", "d"), filled.words)
+        assertEquals(d.words, d.reorder(Order.ROWS).words)
         assertFalse(draft().numbered)
-        assertEquals(listOf("a", "c", "b", "d"), draft().reorder(Order.NUMBERS).words)
         assertTrue(draft().missingAt().isEmpty())
     }
 
@@ -333,8 +326,7 @@ class PhraseDraftTest {
             boxes,
             columns = boxes.indices.toList(),
             rows = boxes.indices.toList(),
-            order = Order.NUMBERS,
-            byNumber = boxes.indices.toList(),
+            order = Order.ROWS,
             numbers = Numbers.Held(10, listOf(7, 8), emptyList(), 0),
         )
         assertEquals(mapOf(6 to 7), d.missingAt())
@@ -359,7 +351,7 @@ class PhraseDraftTest {
         assertEquals(mapOf(6 to 7), gone.missingAt())
         val plain = gone.insert(6, "plain")
         assertEquals(null, plain.entries[6].number)
-        assertEquals(mapOf(6 to 7), plain.missingAt())
+        assertTrue(plain.missingAt().isEmpty())
     }
 
     @Test

@@ -1,6 +1,6 @@
 package com.bitcoinvision.example
 
-enum class Order { NUMBERS, COLUMNS, ROWS }
+enum class Order { COLUMNS, ROWS }
 
 /** What the item numbers written beside the words made of the page. */
 sealed interface Numbers {
@@ -86,7 +86,6 @@ class PhraseDraft private constructor(
     private val boxes: Map<Int, Source>,
     private val columns: List<Int>,
     private val rows: List<Int>,
-    private val byNumber: List<Int>,
     /** What the scan made of the page's numbers, as read: provenance,
      * not the state of the draft. */
     val scanNumbers: Numbers,
@@ -109,7 +108,6 @@ class PhraseDraft private constructor(
         columns: List<Int>,
         rows: List<Int>,
         order: Order,
-        byNumber: List<Int> = columns,
         numbers: Numbers = Numbers.None,
         listNumbered: Boolean = numbers != Numbers.None,
         orderRequiresReview: Boolean = false,
@@ -117,7 +115,6 @@ class PhraseDraft private constructor(
         boxes.withIndex().associate { it.index to it.value },
         columns,
         rows,
-        byNumber,
         numbers,
         listNumbered,
         order,
@@ -129,12 +126,11 @@ class PhraseDraft private constructor(
         boxes.size,
     )
 
-    /** Whether the page's numbers were read as a run, so `Order.NUMBERS` means something. */
+    /** Whether the page's numbers were read as a run. */
     val numbered: Boolean get() = scanNumbers is Numbers.Held
 
     private val sequence: List<Int>
         get() = when (order) {
-            Order.NUMBERS -> byNumber
             Order.COLUMNS -> columns
             Order.ROWS -> rows
         }
@@ -169,21 +165,16 @@ class PhraseDraft private constructor(
         .filter { it in removed }
         .map { Entry(it, chosen[it] ?: boxes.getValue(it).read, boxes.getValue(it), false) }
 
-    /**
-     * Where each number the page's run lacks belongs among the entries,
-     * read by number: the index at which a word carrying it would be
-     * inserted, before the first entry whose number is higher. Several
-     * missing numbers at one place name the lowest. Under either
-     * geometric order the place is no one's to say, and there is none.
-     */
+    /** Offer a missing label only at a gap between increasing labels in display order. */
     fun missingAt(): Map<Int, Int> {
         val held = numbers as? Numbers.Held ?: return emptyMap()
-        if (order != Order.NUMBERS) return emptyMap()
+        val observed = entries.mapNotNull { it.number }
+        if (observed.isEmpty() || observed.zipWithNext().any { (a, b) -> a >= b }) return emptyMap()
         val out = mutableMapOf<Int, Int>()
         for (k in held.missing.sorted()) {
-            val at = entries.indexOfFirst { (it.number ?: Int.MAX_VALUE) > k }
+            val at = entries.indexOfFirst { it.number != null && it.number > k }
                 .let { if (it < 0) entries.size else it }
-            out.putIfAbsent(at, k)
+            if (at == 0 || entries[at - 1].number != null) out.putIfAbsent(at, k)
         }
         return out
     }
@@ -291,7 +282,7 @@ class PhraseDraft private constructor(
         typed: List<Typed> = this.typed,
         checked: Set<Int> = this.checked,
         nextId: Int = this.nextId,
-    ) = PhraseDraft(boxes, columns, rows, byNumber, scanNumbers, listNumbered, order, orderRequiresReview, removed, chosen, typed, checked, nextId)
+    ) = PhraseDraft(boxes, columns, rows, scanNumbers, listNumbered, order, orderRequiresReview, removed, chosen, typed, checked, nextId)
 
     private companion object {
         const val START = -1

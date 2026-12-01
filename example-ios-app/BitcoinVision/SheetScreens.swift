@@ -311,9 +311,7 @@ struct ReviewScreen: View {
                                         highlightedSource = nil
                                         viewModel.highlighted = entry.source == nil ? nil : entry.id
                                         editing = .word(id: entry.id)
-                                    },
-                                    // by number, a row is named by the number written beside it
-                                    label: draft.order == .numbers ? (entry.number.map { "\($0)." } ?? "–") : "\(i + 1)."
+                                    }
                                 )
                             }
                             InsertRow(at: draft.entries.count, missing: missingAt[draft.entries.count]) {
@@ -379,16 +377,13 @@ struct ReviewScreen: View {
             } else if let selected {
                 Text("Highlighted: word \(selected + 1)").accessibilityIdentifier("photo-selection")
             }
-            // a word sheet's fields have one order; a page has two,
-            // and a third when its numbers were read as a run
             if scan.layout == .page {
                 Spacer().frame(height: 4)
-                let orders = Order.entries.filter { $0 != .numbers || draft.numbered }
                 Picker("Reading order", selection: Binding(
                     get: { draft.order },
                     set: { viewModel.reorder(order: $0) }
                 )) {
-                    ForEach(orders, id: \.self) { order in
+                    ForEach(Order.entries, id: \.self) { order in
                         Text(orderLabel(order)).tag(order)
                     }
                 }
@@ -407,7 +402,6 @@ struct ReviewScreen: View {
 
     private func orderLabel(_ order: Order) -> String {
         switch order {
-        case .numbers: return "By number"
         case .columns: return "Down columns"
         case .rows: return "Across rows"
         }
@@ -662,17 +656,15 @@ struct WordRow: View {
     let entry: Entry
     let showCrop: Bool
     let onClick: () -> Void
-    let label: String
     let expectedWord: String?
     let acknowledged: Bool
 
-    init(number: Int, entry: Entry, showCrop: Bool, onClick: @escaping () -> Void, label: String? = nil,
+    init(number: Int, entry: Entry, showCrop: Bool, onClick: @escaping () -> Void,
          expectedWord: String? = nil, acknowledged: Bool = false) {
         self.number = number
         self.entry = entry
         self.showCrop = showCrop
         self.onClick = onClick
-        self.label = label ?? "\(number)."
         self.expectedWord = expectedWord
         self.acknowledged = acknowledged
     }
@@ -680,7 +672,7 @@ struct WordRow: View {
     var body: some View {
         Button(action: onClick) {
             HStack(alignment: .center, spacing: 12) {
-                Text(label)
+                Text("\(number).")
                     .font(.titleMedium)
                     .foregroundStyle(Palette.onSurfaceVariant)
                     .frame(minWidth: 32, alignment: .leading)

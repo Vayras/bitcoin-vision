@@ -1,7 +1,7 @@
 import Foundation
 
 enum Order: CaseIterable, Hashable {
-    case numbers, columns, rows
+    case columns, rows
 
     /** Kotlin's `Order.entries`, in declaration order. */
     static var entries: [Order] { allCases }
@@ -166,7 +166,6 @@ final class PhraseDraft {
     private let boxes: [Source]
     private let columns: [Int]
     private let rows: [Int]
-    private let byNumber: [Int]
     /** What the scan made of the page's numbers, as read: provenance, not the state of the draft. */
     let scanNumbers: Numbers
     let listNumbered: Bool
@@ -184,14 +183,13 @@ final class PhraseDraft {
     let leftOut: [Entry]
 
     private init(
-        boxes: [Source], columns: [Int], rows: [Int], byNumber: [Int], scanNumbers: Numbers, listNumbered: Bool,
+        boxes: [Source], columns: [Int], rows: [Int], scanNumbers: Numbers, listNumbered: Bool,
         order: Order, orderRequiresReview: Bool, removed: Set<Int>, chosen: [Int: String], typed: [Typed],
         checked: Set<Int>, nextId: Int
     ) {
         self.boxes = boxes
         self.columns = columns
         self.rows = rows
-        self.byNumber = byNumber
         self.scanNumbers = scanNumbers
         self.listNumbered = listNumbered
         self.order = order
@@ -204,7 +202,6 @@ final class PhraseDraft {
 
         let sequence: [Int]
         switch order {
-        case .numbers: sequence = byNumber
         case .columns: sequence = columns
         case .rows: sequence = rows
         }
@@ -227,21 +224,18 @@ final class PhraseDraft {
      * Strays start left out; `leftOut` lists them and `restore` puts one
      * back. A word the model is sure of starts ticked; the person's work
      * is the uncertain ones, and every tick stays theirs to undo.
-     * Kotlin's defaults: [byNumber] is [columns], and [listNumbered] is
-     * whether [numbers] is anything but none.
      */
     convenience init(
         boxes: [Source],
         columns: [Int],
         rows: [Int],
         order: Order,
-        byNumber: [Int]? = nil,
         numbers: Numbers = .none,
         listNumbered: Bool? = nil,
         orderRequiresReview: Bool = false
     ) {
         self.init(
-            boxes: boxes, columns: columns, rows: rows, byNumber: byNumber ?? columns, scanNumbers: numbers,
+            boxes: boxes, columns: columns, rows: rows, scanNumbers: numbers,
             listNumbered: listNumbered ?? (numbers != .none), order: order, orderRequiresReview: orderRequiresReview,
             removed: Set(boxes.indices.filter { boxes[$0].stray }), chosen: [:], typed: [],
             checked: orderRequiresReview ? [] : Self.confident(boxes), nextId: boxes.count
@@ -255,7 +249,7 @@ final class PhraseDraft {
 
     private func box(_ id: Int) -> Source? { boxes.indices.contains(id) ? boxes[id] : nil }
 
-    /** Whether the page's numbers were read as a run, so `Order.numbers` means something. */
+    /** Whether the page's numbers were read as a run. */
     var numbered: Bool { if case .held = scanNumbers { return true } else { return false } }
 
     /**
@@ -272,18 +266,15 @@ final class PhraseDraft {
 
     var words: [String] { entries.map(\.word) }
 
-    /**
-     * Where each number the page's run lacks belongs among the entries,
-     * read by number: the index at which a word carrying it would be
-     * inserted, before the first entry whose number is higher. Several
-     * missing numbers at one place name the lowest. Under either
-     * geometric order the place is no one's to say, and there is none.
-     */
+    /** Offer a missing label only at a gap between increasing labels in display order. */
     func missingAt() -> [Int: Int] {
-        guard case let .held(_, missing, _, _) = numbers, order == .numbers else { return [:] }
+        guard case let .held(_, missing, _, _) = numbers else { return [:] }
+        let observed = entries.compactMap(\.number)
+        guard !observed.isEmpty, zip(observed, observed.dropFirst()).allSatisfy(<) else { return [:] }
         var out: [Int: Int] = [:]
         for k in missing.sorted() {
-            let at = entries.firstIndex { ($0.number ?? Int.max) > k } ?? entries.count
+            let at = entries.firstIndex { ($0.number ?? 0) > k } ?? entries.count
+            guard at == 0 || entries[at - 1].number != nil else { continue }
             if out[at] == nil { out[at] = k }
         }
         return out
@@ -415,7 +406,7 @@ final class PhraseDraft {
         nextId: Int? = nil
     ) -> PhraseDraft {
         PhraseDraft(
-            boxes: boxes, columns: columns, rows: rows, byNumber: byNumber, scanNumbers: scanNumbers,
+            boxes: boxes, columns: columns, rows: rows, scanNumbers: scanNumbers,
             listNumbered: listNumbered, order: order ?? self.order,
             orderRequiresReview: orderRequiresReview ?? self.orderRequiresReview,
             removed: removed ?? self.removed, chosen: chosen ?? self.chosen, typed: typed ?? self.typed,

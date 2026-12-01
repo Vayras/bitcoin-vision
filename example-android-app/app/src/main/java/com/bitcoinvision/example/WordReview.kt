@@ -1,9 +1,23 @@
 package com.bitcoinvision.example
 
+import uniffi.bitcoin_vision_mobile.InitialOrder
+import uniffi.bitcoin_vision_mobile.PhraseScan
 import uniffi.bitcoin_vision_mobile.WordReading
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
+
+internal val PhraseScan.readingOrder: Order
+    get() = when (initialOrder) {
+        InitialOrder.ROWS -> Order.ROWS
+        InitialOrder.COLUMNS -> Order.COLUMNS
+        InitialOrder.NUMBERS -> {
+            // Older scans could put unread labels last. Accept only a physical traversal.
+            fun kept(order: List<UInt>) = order.filterNot { words[it.toInt()].stray }
+            val previous = kept(numbered)
+            if (previous == kept(rows) && previous != kept(columns)) Order.ROWS else Order.COLUMNS
+        }
+    }
 
 /** The scanner's existing verdict, unless the person has replaced that read. */
 val Entry.needsAttention: Boolean

@@ -921,7 +921,7 @@ pub enum Layout {
 /// The shared Rust stage's initial traversal, mapped without re-deciding it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum InitialOrder {
-    /// Held numbers take precedence.
+    /// Reserved for scans from older bindings.
     Numbers,
     /// The stage chose rows.
     Rows,
@@ -932,10 +932,9 @@ pub enum InitialOrder {
 impl InitialOrder {
     fn from_name(value: &str) -> Self {
         match value {
-            "numbers" => Self::Numbers,
             "rows" => Self::Rows,
             "columns" => Self::Columns,
-            _ => unreachable!("the scanner has three traversal names"),
+            _ => unreachable!("the scanner chooses rows or columns"),
         }
     }
 }
@@ -967,12 +966,10 @@ pub struct PhraseScan {
     pub rows_pass: bool,
     /// What the page's item numbers made.
     pub numbering: Numbering,
-    /// Indices into `words` in the numbers' order: the numbered words
-    /// by number, then the rest in column order; the column order on a
-    /// page without numbers.
+    /// Compatibility view of the selected physical traversal on a numbered page,
+    /// or the column traversal on a page without a held number sequence.
     pub numbered: Vec<u32>,
-    /// Whether the kept words' picks in the numbers' order pass the
-    /// checksum.
+    /// Whether the kept words in `numbered` pass the checksum.
     pub numbered_pass: bool,
     /// The stage's initial choice; consumers must not reimplement its policy.
     pub initial_order: InitialOrder,

@@ -111,7 +111,7 @@ private struct BackupWordReview: View {
                         Text("Reading order (choose the layout on your paper)")
                             .font(.bodyLarge)
                         HStack(spacing: 8) {
-                            ForEach([Order.columns, .rows, .numbers].filter { model.availableOrders.contains($0) },
+                            ForEach(Order.entries.filter { model.availableOrders.contains($0) },
                                     id: \.self) { order in
                                 orderChip(order)
                             }
@@ -147,13 +147,11 @@ private struct BackupWordReview: View {
         let selected = model.order == order
         let name: String
         switch order {
-        case .numbers: name = "By detected numbers"
         case .columns: name = "Down columns"
         case .rows: name = "Across rows"
         }
         let tag: String
         switch order {
-        case .numbers: tag = "order-numbers"
         case .columns: tag = "order-columns"
         case .rows: tag = "order-rows"
         }
