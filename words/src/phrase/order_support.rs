@@ -1,13 +1,14 @@
-//! Default ordinal dominance comes from layout dimensions, never checksums.
+//! Choose a geometric traversal from observed item numbers and layout dimensions.
 use super::*;
 
-/// Counts of retained geometric groups in the shared writing frame.
+/// Counts of physical columns and rows supplying the reading-order decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderSupport {
-    /// Number of native column groups among retained word observations.
+    /// Number of columns in the measured layout.
     pub columns: usize,
-    /// Number of native row groups among retained word observations.
+    /// Number of rows in the measured layout.
     pub rows: usize,
+    source: &'static str,
 }
 
 impl OrderSupport {
@@ -26,29 +27,157 @@ impl OrderSupport {
         serde_json::json!({"preferred":self.preferred().map(InitialOrder::as_str),
             "columns":self.columns,"rows":self.rows,
             "one_group_sensitive":self.columns.abs_diff(self.rows) <= 1,
-            "source":"retained_box_groups","policy":"longest_dimension_first"})
+            "source":self.source,"policy":"longest_dimension_first"})
     }
 
     pub(super) fn measure(quads: &[Quad], writing: WritingFrame) -> Self {
-        let layout = crate::layout::PageLayout::with_writing(quads, writing);
+        let retained: Vec<_> = (0..quads.len()).collect();
+        let layout = crate::layout::PageLayout::reading(quads, &retained, writing);
+        Self::from_layout(&layout)
+    }
+
+    fn from_layout(layout: &crate::layout::PageLayout) -> Self {
         Self {
             columns: layout.columns.len(),
             rows: layout.rows.len(),
+            source: "retained_box_groups",
         }
+    }
+}
+
+/// The walk used to number the cells of a complete, measured word grid.
+#[derive(Clone, Debug)]
+pub struct GridTraversal {
+    pub(super) order: InitialOrder,
+    pub(super) requires_review: bool,
+    pub(super) basis: &'static str,
+    pub(super) support: OrderSupport,
+    /// Independent gutter readings, indexed down each column.
+    observed: Vec<Option<u32>>,
+}
+
+impl GridTraversal {
+    pub(super) fn from_gutters(columns: usize, rows: usize, observed: Vec<Option<u32>>) -> Self {
+        debug_assert_eq!(observed.len(), columns * rows);
+        let down: Vec<_> = (0..observed.len()).collect();
+        let across: Vec<_> = (0..rows)
+            .flat_map(|r| (0..columns).map(move |c| c * rows + r))
+            .collect();
+        let support = OrderSupport {
+            columns,
+            rows,
+            source: "measured_grid_cells",
+        };
+        let (order, requires_review, basis) = decide(&down, &across, Some(&observed), &support);
+        Self { order, requires_review, basis, support, observed }
+    }
+
+    pub(super) fn gutter_numbers(&self, column: usize) -> &[Option<u32>] {
+        let rows = self.support.rows;
+        &self.observed[column * rows..(column + 1) * rows]
+    }
+
+    pub(super) fn ordinal(&self, column: usize, row: usize) -> usize {
+        let slot = match self.order {
+            InitialOrder::Rows => row * self.support.columns + column,
+            InitialOrder::Columns => column * self.support.rows + row,
+        };
+        slot + 1
+    }
+}
+
+/// A measured grid has already selected its walk. Elsewhere the label fitter
+/// can still compare both physical orders.
+pub(super) fn candidate_orders<'a>(
+    grid: Option<&GridTraversal>,
+    columns: &'a [usize],
+    rows: &'a [usize],
+) -> [&'a [usize]; 2] {
+    match grid.map(|g| g.order) {
+        Some(InitialOrder::Rows) => [rows, rows],
+        Some(InitialOrder::Columns) => [columns, columns],
+        None => [columns, rows],
+    }
+}
+
+impl PageScan {
+    /// Freeze the physical walks after every cut, replacement and keep decision.
+    /// A removed heading or a replacement's parent must not set a word's final position.
+    pub(super) fn settle_reading_order(
+        &mut self,
+        writing: WritingFrame,
+        progress: &mut Stage<'_>,
+    ) -> Option<Vec<usize>> {
+        let (retained, excluded): (Vec<_>, _) =
+            (0..self.words.len()).partition(|&i| !self.words[i].stray);
+        if retained.is_empty() {
+            return None;
+        }
+        let layout =
+            crate::layout::PageLayout::reading(self.words.iter().map(|w| &w.quad), &retained, writing);
+        let (columns, rows) = layout.including_excluded(&excluded);
+        for (rank, &i) in rows.iter().enumerate() {
+            self.words[i].row_rank = rank;
+        }
+        if columns.iter().copied().eq(0..self.words.len()) {
+            return None;
+        }
+        for (rank, &i) in columns.iter().enumerate() {
+            self.words[i].column_rank = rank;
+        }
+        Some(self.reindex_words(progress))
+    }
+}
+
+/// Compare the two physical walks against absolute labels on a complete array.
+/// Two distinguishing matches are needed so one misread cannot choose the walk.
+fn order_from_slots(
+    columns: &[usize],
+    rows: &[usize],
+    numbers: &[Option<u32>],
+) -> Option<InitialOrder> {
+    let matches = |walk: &[usize]| {
+        walk.iter().enumerate().filter(|&(slot, &i)| numbers[i] == Some(slot as u32 + 1)).count()
+    };
+    let down = matches(columns);
+    let across = matches(rows);
+    if across >= down + 2 {
+        Some(InitialOrder::Rows)
+    } else if down >= across + 2 {
+        Some(InitialOrder::Columns)
+    } else {
+        None
     }
 }
 
 // Deliberately no checksum or word-confidence parameters: neither is layout.
 pub(super) fn decide(
-    numbered: bool,
-    same: bool,
+    columns: &[usize],
+    rows: &[usize],
+    observed: Option<&[Option<u32>]>,
     support: &OrderSupport,
 ) -> (InitialOrder, bool, &'static str) {
-    if numbered {
-        (InitialOrder::Numbers, false, "held_numbers")
-    } else if same {
-        (InitialOrder::Columns, false, "same_retained_traversal")
-    } else if let Some(order) = support.preferred() {
+    if columns == rows {
+        return (InitialOrder::Columns, false, "same_retained_traversal");
+    }
+    if let Some(numbers) = observed {
+        use crate::numbering::inversions;
+        use std::cmp::Ordering;
+        match inversions(numbers, columns).cmp(&inversions(numbers, rows)) {
+            Ordering::Less => return (InitialOrder::Columns, false, "held_numbers"),
+            Ordering::Greater => return (InitialOrder::Rows, false, "held_numbers"),
+            Ordering::Equal => {}
+        }
+        // Two labels in the same column can increase in both walks, but only
+        // one walk puts them in their printed slots (e.g. 4 and 7 in a 3×4 grid).
+        if matches!(columns.len(), 12 | 15 | 18 | 21 | 24)
+            && columns.len() == support.columns * support.rows
+            && let Some(order) = order_from_slots(columns, rows, numbers)
+        {
+            return (order, false, "observed_number_slots");
+        }
+    }
+    if let Some(order) = support.preferred() {
         // Preserve the user's default even near a tie, but do not present it
         // as settled when one missed/extra group could erase the preference.
         let sensitive = support.columns.abs_diff(support.rows) <= 1;
@@ -105,7 +234,7 @@ mod tests {
                         })
                         .collect();
                     let support = OrderSupport::measure(&quads, writing);
-                    assert_eq!(support, OrderSupport { columns, rows });
+                    assert_eq!((support.columns, support.rows), (columns, rows));
                     assert_eq!(support.preferred(), expected);
                 }
             }
@@ -117,7 +246,9 @@ mod tests {
     }
 
     #[test]
-    fn labels_override_dimension_and_ties_never_claim_order_confirmation() {
+    fn only_distinguishing_labels_override_the_layout_default() {
+        let down = [0, 1, 2, 3];
+        let across = [0, 2, 1, 3];
         for (columns, rows) in [
             (2, 6),
             (6, 2),
@@ -128,15 +259,34 @@ mod tests {
             (2, 4),
             (4, 2),
         ] {
-            let support = OrderSupport { columns, rows };
-            assert_eq!(
-                decide(true, false, &support),
-                (InitialOrder::Numbers, false, "held_numbers")
-            );
-            assert!(!decide(false, true, &support).1);
-            let (order, review, _) = decide(false, false, &support);
+            let support = OrderSupport { columns, rows, source: "retained_box_groups" };
+            let ascending = [None, Some(2), Some(3), None];
+            let swapped = [None, Some(3), Some(2), None];
+            assert_eq!(decide(&down, &across, Some(&ascending), &support),
+                (InitialOrder::Columns, false, "held_numbers"));
+            assert_eq!(decide(&down, &across, Some(&swapped), &support),
+                (InitialOrder::Rows, false, "held_numbers"));
+            assert_eq!(decide(&down, &down, Some(&swapped), &support),
+                (InitialOrder::Columns, false, "same_retained_traversal"));
+            let tied = [Some(1), None, None, Some(4)];
+            let fallback = decide(&down, &across, None, &support);
+            assert_eq!(decide(&down, &across, Some(&tied), &support), fallback);
+            let (order, review, _) = fallback;
             assert_eq!(review, columns.abs_diff(rows) <= 1);
             assert_eq!(order, support.preferred().unwrap_or(InitialOrder::Columns));
         }
+    }
+
+    #[test]
+    fn two_numbered_slots_on_one_margin_distinguish_a_complete_grid() {
+        let columns: Vec<_> = (0..12).collect();
+        let rows = [0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11];
+        let support = OrderSupport { columns: 3, rows: 4, source: "retained_box_groups" };
+        let mut labels = [None; 12];
+        labels[1] = Some(4);
+        assert_eq!(decide(&columns, &rows, Some(&labels), &support).0, InitialOrder::Columns);
+        labels[2] = Some(7);
+        assert_eq!(decide(&columns, &rows, Some(&labels), &support),
+            (InitialOrder::Rows, false, "observed_number_slots"));
     }
 }

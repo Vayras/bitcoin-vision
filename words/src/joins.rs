@@ -111,6 +111,151 @@ pub(crate) fn union_in(a: &Quad, b: &Quad, writing: WritingFrame) -> Quad {
     writing.unproject(&union(&writing.project(a), &writing.project(b)))
 }
 
+/// Detached pieces of spaced handwriting can each receive a plausible
+/// reading. In a complete single column, check whether the ink repeats at
+/// the same letter pitch across their proposed union.
+fn spaced_letters(
+    photo: &image::RgbImage,
+    quad: Quad,
+    writing: WritingFrame,
+    missing_interval: Option<(f32, f32)>,
+) -> bool {
+    let frame = writing.crop_frame(&quad, 0.);
+    if !matches!(crate::read_budget::pixels_ceil(frame), Ok(1..=MAX_CROP_PIXELS)) {
+        return false;
+    }
+    let crop = crate::split::level_crop_in(photo, frame);
+    let mut mask = crate::split::binarise(&crop);
+    crate::split::strip_rules(&mut mask);
+    let h = mask.len();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for x in 0..crop.width() as usize {
+        if mask[h/4..h-h/4].iter().filter(|row| row[x]).count() < 2 { continue; }
+        match spans.last_mut() {
+            Some((_, end)) if *end == x => *end += 1,
+            _ => spans.push((x, x+1)),
+        }
+    }
+    spans.retain(|&(l,r)| r-l >= 2);
+    if spans.len() < 3 { return false; }
+    // When the detector leaves more than one fragment height uncovered,
+    // the photo must show a letter centred in the uncovered interval.
+    if let Some((start, end)) = missing_interval {
+        if !spans.iter().any(|&(l, r)| {
+            let center = (l + r) as f32 / 2.;
+            start <= center && center <= end
+        }) {
+            return false;
+        }
+    }
+    let mut shortest = f32::INFINITY;
+    let mut longest = 0.0_f32;
+    for pair in spans.windows(2) {
+        let [(l,r),(next,end)] = [pair[0],pair[1]];
+        let pitch = (next + end - l - r) as f32 / 2.;
+        shortest = shortest.min(pitch);
+        longest = longest.max(pitch);
+    }
+    // A large inter-word gap breaks the rhythm established on either side.
+    longest <= 1.5 * shortest && longest <= frame.h
+}
+
+/// A prefix probe stores its literal read even when the read fails the label
+/// grammar. Only a supported label constrains a fragment join.
+fn has_label_evidence(word: &WordBox) -> bool {
+    !word.evidence.labels.is_empty()
+        || word.label.as_deref().and_then(crate::numbering::label_of).is_some()
+}
+
+pub(crate) struct RowJoin {
+    pub owner: usize,
+    pub fragment: usize,
+    pub quad: Quad,
+    /// Whether the quad already encloses the pen measured in the photo.
+    pub measured: bool,
+}
+
+/// Find one disjoint pair in a physical row after overlap repair.
+pub(crate) fn split_row_word(
+    photo: &image::RgbImage,
+    boxes: &[Quad],
+    writing: WritingFrame,
+    scan: &PageScan,
+    kept: &[usize],
+) -> Option<RowJoin> {
+    if boxes.len() <= 12 { return None; }
+    let layout = PageLayout::with_writing(boxes, writing);
+    if !layout.complete_column_with_fragments() { return None; }
+    let single: Vec<_> = layout.rows.iter().filter(|row| row.len() == 1)
+        .map(|row| layout.observation_bounds(row[0])).collect();
+    let left_edge = single.iter().map(|b| b[0]).fold(f32::INFINITY, f32::min);
+    let right_edge = single.iter().map(|b| b[2]).fold(f32::NEG_INFINITY, f32::max);
+    for row in &layout.rows {
+        let &[left, right] = row.as_slice() else { continue; };
+        let a = &scan.words[kept[left]];
+        let b = &scan.words[kept[right]];
+        if [a, b].iter().any(|w| w.geometry_owned() || w.number.is_some()) {
+            continue;
+        }
+        let [al, at, ar, ab] = layout.observation_bounds(left);
+        let [bl, bt, br, bb] = layout.observation_bounds(right);
+        let shorter = (ab - at).min(bb - bt);
+        let gap = bl - ar;
+        #[cfg(feature = "onnx")]
+        if let WritingFrame::Page(dir) = writing {
+            let part_width = ar-al;
+            if !has_label_evidence(a) && !has_label_evidence(b) && ab-at < (bb-bt)/3.
+                && part_width < (br-bl)/4. && gap.abs() <= shorter
+                && (bt..=bb).contains(&((at+ab)/2.)) {
+                let labels: Vec<_> = scan.words.iter().flat_map(|w| &w.evidence.labels)
+                    .filter(|l| l.origin == "standalone" && l.ordinal.is_some() && !l.ambiguous)
+                    .map(|l| crate::layout::bounds(&writing.project(&Quad(l.corners)))).collect();
+                if let Some(q) = crate::detect::fragmented_pen_word(photo, dir,
+                    layout.observation_bounds(left), layout.observation_bounds(right), &single, &labels) {
+                    return Some(RowJoin { owner: left, fragment: right, quad: q, measured: true });
+                }
+            }
+        }
+        if shorter <= 0. || gap < 0. || ab.min(bb) - at.max(bt) < 0.5 * shorter { continue; }
+        let mut combined = union_in(&boxes[left], &boxes[right], writing);
+        let mut missing_interval = (gap > shorter).then_some((ar - al, bl - al));
+        if has_label_evidence(a) { continue; }
+        let right_has_label = has_label_evidence(b);
+        if right_has_label {
+            // OCR can read a detached handwritten loop as a numeral and
+            // attach it to the next letter. Preserve its full height when
+            // the measured letter spacing confirms it belongs to this row.
+            if scan.numbering.has_held_sequence() { continue; }
+            let [mark] = b.evidence.labels.as_slice() else { continue; };
+            if mark.origin != "beside" || mark.ambiguous || mark.dotted || mark.ordinal.is_none()
+                || b.label.as_deref() != Some(mark.literal.as_str()) { continue; }
+            let middle = Quad(mark.corners);
+            let [l, t, r, bot] = crate::layout::bounds(&writing.project(&middle));
+            let cx = (l + r) / 2.;
+            let cy = (t + bot) / 2.;
+            if cx < ar || bl < cx || cy < at.max(bt) || ab.min(bb) < cy { continue; }
+            combined = union_in(&combined, &middle, writing);
+            missing_interval = Some((ar - al, bl - al));
+        }
+        if !right_has_label && layout.rows.len() + 1 == boxes.len() && gap <= 0.5 * shorter {
+            if let (Some(prefix), Some(suffix)) = (&a.raw, &b.raw) {
+                let (prefix, suffix) = (prefix.text.trim(), suffix.text.trim());
+                if !prefix.is_empty() && !suffix.is_empty()
+                    && prefix.bytes().chain(suffix.bytes()).all(|c| c.is_ascii_alphabetic())
+                    && crate::vocabulary::Word::from_bip39(&format!("{prefix}{suffix}")).is_some() {
+                    return Some(RowJoin { owner: left, fragment: right, quad: combined, measured: false });
+                }
+            }
+        }
+        if single.len() * 2 > layout.rows.len() && al >= left_edge - shorter / 2.
+            && br <= right_edge + shorter / 2.
+            && spaced_letters(photo, combined, writing, missing_interval) {
+            return Some(RowJoin { owner: left, fragment: right, quad: combined, measured: false });
+        }
+    }
+    None
+}
+
 fn read_reason(a: &WordBox, b: &WordBox, joined: &WordBox) -> &'static str {
     if a.verdict() == Verdict::Accept || b.verdict() == Verdict::Accept {
         return "parent_accepted";
@@ -298,6 +443,33 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
+    fn a_stored_prefix_read_must_qualify_as_a_label() {
+        let mut word = WordBox::read_at(Quad([(0., 0.); 4]));
+        word.label = Some("C".into());
+        assert!(!has_label_evidence(&word));
+        for label in ["9", "2.", "l"] {
+            word.label = Some(label.into());
+            assert!(has_label_evidence(&word));
+        }
+    }
+
+    #[test]
+    fn a_wide_gap_interrupts_the_measured_letter_pitch() {
+        for (last, matches) in [(63, true), (90, false)] {
+            let mut photo = image::RgbImage::from_pixel(130, 56, image::Rgb([230; 3]));
+            for start in [15, 31, 47, last] {
+                for x in start..start + 5 {
+                    for y in 18..41 { photo.put_pixel(x, y, image::Rgb([32; 3])); }
+                }
+            }
+            let q = Quad([(10., 12.), (110., 12.), (110., 44.), (10., 44.)]);
+            assert_eq!(spaced_letters(&photo, q, WritingFrame::Local, None), matches);
+            assert_eq!(spaced_letters(&photo, q, WritingFrame::Local, Some((35., 45.))), matches);
+            assert!(!spaced_letters(&photo, q, WritingFrame::Local, Some((28., 33.))));
+        }
+    }
+
+    #[test]
     fn observed_joins_use_the_same_result_permutation_and_rejected_trials_restore_state() {
         struct Recorder(Mutex<Vec<Event>>);
         impl Observer for Recorder {
@@ -314,6 +486,7 @@ mod tests {
             ];
             let mut scan = PageScan {
                 page_direction: None,
+                grid_traversal: None,
                 width: 120,
                 height: 100,
                 sources: quads
@@ -500,6 +673,7 @@ mod tests {
         ];
         let mut scan = PageScan {
             page_direction: None,
+            grid_traversal: None,
             width: 120,
             height: 100,
             sources: vec![],

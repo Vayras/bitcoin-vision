@@ -211,7 +211,7 @@ mod tests {
             eligible[main + 3] = false;
             let plain = crate::region::apart_in(&layout, &eligible);
             let mut traces = vec![Some(DecisionTrace::default()); quads.len()];
-            let traced = crate::region::apart_in_observed(&layout, &eligible, |i, make| {
+            let traced = crate::region::apart_in_observed(&layout, &eligible, &vec![false; quads.len()], |i, make| {
                 DecisionTrace::push(&mut traces[i], make)
             });
             assert_eq!(plain, traced);
@@ -235,6 +235,7 @@ mod tests {
                 crate::region::apart_in_observed(
                     &layout,
                     &eligible,
+                    &vec![false; quads.len()],
                     |_, make| DecisionTrace::push(&mut None, make)
                 )
             );
@@ -244,6 +245,10 @@ mod tests {
     #[test]
     fn cut_trace_preserves_branch_reads_geometry_matching_and_selection() {
         for (raw, token, cut, after_raw, after_prob, number, held, can_read, narrowed, calls) in [
+            ("2..wheel.", Some("2."), Some(12), "Wheel.", 0.8, Some(2), true, true, true, 1),
+            ("8..enjoy", Some(".."), Some(12), "enjoy", 0.8, Some(8), true, true, true, 1),
+            ("8..enjoy", Some(".."), Some(12), "joy", 0.8, Some(8), true, true, false, 1),
+            ("8..enjoy", Some(".."), Some(12), "enjoy", 0.8, Some(9), true, true, false, 0),
             (
                 "9.Hobby",
                 Some("9."),
@@ -403,6 +408,7 @@ mod tests {
                     labelled.evidence[0],
                     can_read,
                     CROP_MARGIN,
+                    |_| unreachable!("blank fixture contains no isolated label"),
                     |p, cut| {
                         read_count += 1;
                         Ok(Past {

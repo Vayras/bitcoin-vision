@@ -16,7 +16,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import uniffi.bitcoin_vision_mobile.InitialOrder
 import uniffi.bitcoin_vision_mobile.Numbering
 import uniffi.bitcoin_vision_mobile.VisionException
 import uniffi.bitcoin_vision_mobile.PhraseScan
@@ -317,12 +316,7 @@ class SheetViewModel(app: Application) : AndroidViewModel(app) {
             result.words.map { it.reviewSource() },
             result.columns.map { it.toInt() },
             result.rows.map { it.toInt() },
-            when (result.initialOrder) {
-                InitialOrder.NUMBERS -> Order.NUMBERS
-                InitialOrder.ROWS -> Order.ROWS
-                InitialOrder.COLUMNS -> Order.COLUMNS
-            },
-            byNumber = result.numbered.map { it.toInt() },
+            result.readingOrder,
             numbers = numbers,
             listNumbered = result.listNumbered,
             orderRequiresReview = result.orderRequiresReview,

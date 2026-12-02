@@ -88,6 +88,28 @@ pub struct Document {
     pub observations: Vec<Observation>,
 }
 
+impl Document {
+    /// The phrase as read, healed where it fails the checksum: off unless
+    /// asked for, and never a change to the readings. Any suggestion must
+    /// have each changed word confirmed against the paper before it is used.
+    pub fn healing(&self) -> crate::healing::Healing {
+        let phrase: Vec<_> = self
+            .ordered_observations
+            .iter()
+            .map(|&i| {
+                let o = &self.observations[i];
+                crate::healing::Reading {
+                    word: o.selected.unwrap_or(""),
+                    confidence: o.confidence,
+                    check: o.check,
+                    alternatives: &o.alternatives,
+                }
+            })
+            .collect();
+        crate::healing::heal(&phrase)
+    }
+}
+
 impl ScanResult {
     /// Projects saved decisions only: does not rerun, crop, rank or reorder.
     pub fn document(&self) -> Document {

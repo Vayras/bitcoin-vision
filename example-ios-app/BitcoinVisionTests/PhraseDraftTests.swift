@@ -283,28 +283,21 @@ final class PhraseDraftTests: XCTestCase {
         XCTAssertEqual(["a", "sea", "b", "cat"], removed.restore(id: 1).words)
     }
 
-    func test_a_numbered_page_reads_by_number_and_a_missing_number_is_placed_and_named() {
+    func test_missing_or_scrambled_labels_never_move_a_word() {
         // a, b, c, d on the page; the numbers beside them 2, none, 1, 4, so 3 is missing
         let d = PhraseDraft(
             boxes: [source("a", number: 2), source("b"), source("c", number: 1), source("d", number: 4)],
-            columns: [0, 1, 2, 3], rows: [0, 1, 2, 3], order: .numbers,
-            byNumber: [2, 0, 3, 1],
+            columns: [0, 1, 2, 3], rows: [0, 1, 2, 3], order: .columns,
             numbers: .held(count: 4, missing: [3], outOfPlace: [], unresolved: 0)
         )
         XCTAssertTrue(d.numbered)
-        XCTAssertEqual(["c", "a", "d", "b"], d.words)
-        // word 3 belongs before d, the first word numbered higher
-        XCTAssertEqual([2: 3], d.missingAt())
+        XCTAssertEqual(["a", "b", "c", "d"], d.words)
+        XCTAssertTrue(d.missingAt().isEmpty)
         XCTAssertEqual("4 words: word 3 was not found", phraseStatus(count: 4, passes: false, numbers: d.numbers))
         let filled = d.insert(at: 2, word: "x")
-        XCTAssertEqual(["c", "a", "x", "d", "b"], filled.words)
-        // the same words down columns, the numbers still on them, and
-        // no place to say where 3 would go
-        XCTAssertEqual(["a", "b", "c", "d"], d.reorder(order: .columns).words)
-        XCTAssertTrue(d.reorder(order: .columns).missingAt().isEmpty)
-        // an unnumbered page has no numbered order to speak of
+        XCTAssertEqual(["a", "b", "x", "c", "d"], filled.words)
+        XCTAssertEqual(d.words, d.reorder(order: .rows).words)
         XCTAssertFalse(draft().numbered)
-        XCTAssertEqual(["a", "c", "b", "d"], draft().reorder(order: .numbers).words)
         XCTAssertTrue(draft().missingAt().isEmpty)
     }
 
@@ -312,8 +305,7 @@ final class PhraseDraftTests: XCTestCase {
         // numbers 1..6 and 9..10 on eight boxes: 7 and 8 are missing
         let boxes = (1...10).filter { $0 != 7 && $0 != 8 }.map { source("w\($0)", number: $0) }
         let d = PhraseDraft(
-            boxes: boxes, columns: Array(boxes.indices), rows: Array(boxes.indices), order: .numbers,
-            byNumber: Array(boxes.indices),
+            boxes: boxes, columns: Array(boxes.indices), rows: Array(boxes.indices), order: .rows,
             numbers: .held(count: 10, missing: [7, 8], outOfPlace: [], unresolved: 0)
         )
         XCTAssertEqual([6: 7], d.missingAt())
@@ -340,7 +332,7 @@ final class PhraseDraftTests: XCTestCase {
         XCTAssertEqual([6: 7], gone.missingAt())
         let plain = gone.insert(at: 6, word: "plain")
         XCTAssertNil(plain.entries[6].number)
-        XCTAssertEqual([6: 7], plain.missingAt())
+        XCTAssertTrue(plain.missingAt().isEmpty)
     }
 
     func test_the_numbering_note_says_what_the_page_s_numbers_left_open() {

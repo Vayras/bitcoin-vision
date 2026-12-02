@@ -165,6 +165,7 @@ fn selected_disagreement_and_agreement_drive_union_identity_protection() {
 fn scan(input: &Input, sources: Vec<RawSource>) -> PageScan {
     PageScan {
         page_direction: None,
+        grid_traversal: None,
         width: 1000,
         height: 2000,
         sources,
@@ -534,6 +535,54 @@ const TRAVERSALS: [Traversal; 3] = [
     Traversal::Grouped { workers: 8 },
     Traversal::InInputOrder,
 ];
+
+#[test]
+fn final_reads_publish_in_order_and_report_the_first_error() {
+    let changes: Vec<_> = [3, 7, 9, 12]
+        .into_iter()
+        .map(|i| (i, q(i as f32, 0., 20., 10.)))
+        .collect();
+    for traversal in TRAVERSALS {
+        let mut published = Vec::new();
+        let result = traversal.read_changes(
+            &changes,
+            |quad| {
+                let x = quad.0[0].0 as usize;
+                if x >= 9 {
+                    Err(format!("failed at {x}"))
+                } else {
+                    Ok(x)
+                }
+            },
+            |index, _, value| {
+                published.push((index, value));
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err("failed at 9".into()));
+        assert_eq!(published, [(3, 3), (7, 7)]);
+    }
+}
+
+#[cfg(feature = "scan-profile")]
+#[test]
+fn final_reads_cannot_escape_the_callers_inference_limit() {
+    use crate::inference_limit::{Kind, Scope, before};
+    let limit = Scope::new(1, 0).unwrap();
+    let changes = [(0, q(0., 0., 20., 10.)), (1, q(0., 15., 20., 10.))];
+    let mut published = Vec::new();
+    let result = Traversal::Grouped { workers: 2 }.read_changes(
+        &changes,
+        |_| before(Kind::Classifier),
+        |index, _, ()| {
+            published.push(index);
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(published, [0]);
+    assert_eq!(limit.report()["classifier_calls"], 1);
+}
 
 fn rescue_indices(input: &Input) -> Vec<usize> {
     (0..input.quads.len())
@@ -1228,6 +1277,20 @@ fn no_inference_starts_on_any_reading_thread_once_the_scan_is_cancelled() {
             ran < 2 + workers && ran < n,
             "{ran} of {n} reads ran on {workers} workers after a cancel at 2"
         );
+
+        let changed: Vec<_> = input.quads.iter().copied().enumerate().collect();
+        let extra = AtomicUsize::new(0);
+        let result = Traversal::Grouped { workers }.read_changes(
+            &changed,
+            |_| {
+                bitcoin_vision_core::scan::check().map_err(|e| e.to_string())?;
+                extra.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_, _, ()| panic!("cancelled crop published"),
+        );
+        assert_eq!(result, Err("scan cancelled".to_string()));
+        assert_eq!(extra.into_inner(), 0);
     }
 }
 

@@ -170,6 +170,14 @@ fn position_diagnostics(
 /// vertical one. The image crate's own triangle filter rounds otherwise
 /// and moves a letter on one crop in seventy.
 pub fn pil_bilinear(src: &RgbImage, out_w: u32, out_h: u32) -> RgbImage {
+    resample::<3, _>(src, out_w, out_h)
+}
+
+fn resample<const CHANNELS: usize, P: image::Pixel<Subpixel = u8>>(
+    src: &image::ImageBuffer<P, Vec<u8>>,
+    out_w: u32,
+    out_h: u32,
+) -> image::ImageBuffer<P, Vec<u8>> {
     const PRECISION: i32 = 22;
     fn coefficients(in_size: u32, out_size: u32) -> Vec<(usize, Vec<i32>)> {
         let scale = in_size as f64 / out_size as f64;
@@ -205,56 +213,37 @@ pub fn pil_bilinear(src: &RgbImage, out_w: u32, out_h: u32) -> RgbImage {
             })
             .collect()
     }
-    fn clip8(v: i64) -> u8 {
-        (v >> PRECISION).clamp(0, 255) as u8
+    fn sample<const N: usize, P: image::Pixel<Subpixel = u8>>(
+        weights: &[i32],
+        pixel: impl Fn(usize) -> P,
+    ) -> P {
+        let mut sums = [1i64 << (PRECISION - 1); N];
+        for (i, &weight) in weights.iter().enumerate() {
+            let p = pixel(i);
+            for (sum, &v) in sums.iter_mut().zip(p.channels()) {
+                *sum += i64::from(v) * i64::from(weight);
+            }
+        }
+        *P::from_slice(&sums.map(|v| (v >> PRECISION).clamp(0, 255) as u8))
     }
     let (w, h) = src.dimensions();
     let horizontal = coefficients(w, out_w);
-    let mut mid = RgbImage::new(out_w, h);
-    for y in 0..h {
-        for (xx, (xmin, k)) in horizontal.iter().enumerate() {
-            let mut acc = [1i64 << (PRECISION - 1); 3];
-            for (i, &weight) in k.iter().enumerate() {
-                let px = src.get_pixel(*xmin as u32 + i as u32, y);
-                for c in 0..3 {
-                    acc[c] += px[c] as i64 * weight as i64;
-                }
-            }
-            mid.put_pixel(
-                xx as u32,
-                y,
-                image::Rgb([clip8(acc[0]), clip8(acc[1]), clip8(acc[2])]),
-            );
-        }
-    }
+    let mid = image::ImageBuffer::<P, Vec<u8>>::from_fn(out_w, h, |x, y| {
+        let (start, weights) = &horizontal[x as usize];
+        sample::<CHANNELS, P>(weights, |i| *src.get_pixel((start + i) as u32, y))
+    });
     let vertical = coefficients(h, out_h);
-    let mut out = RgbImage::new(out_w, out_h);
-    for (yy, (ymin, k)) in vertical.iter().enumerate() {
-        for x in 0..out_w {
-            let mut acc = [1i64 << (PRECISION - 1); 3];
-            for (i, &weight) in k.iter().enumerate() {
-                let px = mid.get_pixel(x, *ymin as u32 + i as u32);
-                for c in 0..3 {
-                    acc[c] += px[c] as i64 * weight as i64;
-                }
-            }
-            out.put_pixel(
-                x,
-                yy as u32,
-                image::Rgb([clip8(acc[0]), clip8(acc[1]), clip8(acc[2])]),
-            );
-        }
-    }
-    out
+    image::ImageBuffer::from_fn(out_w, out_h, |x, y| {
+        let (start, weights) = &vertical[y as usize];
+        sample::<CHANNELS, P>(weights, |i| *mid.get_pixel(x, (start + i) as u32))
+    })
 }
 
 /// The line input the entrant makes of a crop: 48 tall, the aspect kept,
 /// each channel `v / 127.5 - 1`, laid out `1×3×48×W`.
 #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
 fn line_input(crop: &RgbImage) -> (Vec<f32>, u32) {
-    let (w, h) = crop.dimensions();
-    let width =
-        ((w as f32 * LINE_HEIGHT as f32 / h as f32).round() as u32).clamp(MIN_WIDTH, MAX_WIDTH);
+    let width = line_width(crop.width(), crop.height());
     let resized = pil_bilinear(crop, width, LINE_HEIGHT);
     let plane = (LINE_HEIGHT * width) as usize;
     let mut input = vec![0f32; 3 * plane];
@@ -264,6 +253,24 @@ fn line_input(crop: &RgbImage) -> (Vec<f32>, u32) {
             input[c * plane + at] = px[c] as f32 / 127.5 - 1.0;
         }
     }
+    (input, width)
+}
+
+fn line_width(w: u32, h: u32) -> u32 {
+    ((w as f32 * LINE_HEIGHT as f32 / h as f32).round() as u32).clamp(MIN_WIDTH, MAX_WIDTH)
+}
+
+/// The scanner extracts grayscale crops. Resample one plane and repeat the
+/// normalized values in the three input channels expected by the OCR model.
+#[cfg(any(feature = "onnx", test))]
+fn gray_line_input(crop: &image::GrayImage) -> (Vec<f32>, u32) {
+    let width = line_width(crop.width(), crop.height());
+    let resized = resample::<1, _>(crop, width, LINE_HEIGHT);
+    let plane = resized.as_raw();
+    let mut input = Vec::with_capacity(3 * plane.len());
+    input.extend(plane.iter().map(|&v| f32::from(v) / 127.5 - 1.0));
+    input.extend_from_within(..plane.len());
+    input.extend_from_within(..plane.len());
     (input, width)
 }
 
@@ -293,7 +300,7 @@ mod with_onnx {
 
     #[cfg(feature = "scan-profile")]
     use super::PLANS_KEPT;
-    use super::{LINE_HEIGHT, LineRead, Preparation, classes, decode, line_input};
+    use super::{LINE_HEIGHT, LineRead, Preparation, classes, decode, gray_line_input, line_input};
 
     #[cfg(feature = "scan-profile")]
     struct ConcretePlans {
@@ -600,12 +607,16 @@ mod with_onnx {
         }
 
         fn frames(&self, crop: &RgbImage) -> Result<Vec<Vec<f32>>, String> {
-            self.frames_with_width(crop).map(|(frames, _)| frames)
+            self.frames_with_width(|| line_input(crop))
+                .map(|(frames, _)| frames)
         }
 
-        fn frames_with_width(&self, crop: &RgbImage) -> Result<(Vec<Vec<f32>>, u32), String> {
+        fn frames_with_width(
+            &self,
+            prepare: impl FnOnce() -> (Vec<f32>, u32),
+        ) -> Result<(Vec<Vec<f32>>, u32), String> {
             let _input = crate::timing::span("ocr.input");
-            let (input, width) = line_input(crop);
+            let (input, width) = prepare();
             let tensor = Tensor::from_shape(&[1, 3, LINE_HEIGHT as usize, width as usize], &input)
                 .map_err(|e| e.to_string())?;
             drop(_input);
@@ -655,7 +666,9 @@ mod with_onnx {
 
         /// Reads a grey crop, the level crops the stage cuts.
         pub fn read(&self, crop: &GrayImage) -> Result<LineRead, String> {
-            self.read_rgb(&image::DynamicImage::ImageLuma8(crop.clone()).into_rgb8())
+            let _read = crate::timing::span("ocr.read");
+            let (frames, _) = self.frames_with_width(|| gray_line_input(crop))?;
+            Ok(decode(&frames, &self.chars))
         }
 
         /// Reads one unchanged crop once, retaining the existing CTC output and
@@ -671,8 +684,7 @@ mod with_onnx {
                 return Err("empty CTC diagnostic crop".into());
             }
             let _read = crate::timing::span("ocr.read");
-            let rgb = image::DynamicImage::ImageLuma8(crop.clone()).into_rgb8();
-            let (frames, width) = self.frames_with_width(&rgb)?;
+            let (frames, width) = self.frames_with_width(|| gray_line_input(crop))?;
             super::position_diagnostics(&frames, &self.chars, crop.dimensions(), width)
         }
     }
@@ -761,6 +773,17 @@ mod tests {
                 confidence: 0.0
             }
         );
+    }
+
+    #[test]
+    fn grayscale_and_rgb_feed_identical_values_to_the_recogniser() {
+        for (w, h) in [(1, 19), (37, 17), (171, 89), (487, 16)] {
+            let gray = image::GrayImage::from_fn(w, h, |x, y| {
+                image::Luma([(x * 53 + y * 79 + x * y) as u8])
+            });
+            let rgb = RgbImage::from_fn(w, h, |x, y| image::Rgb([gray[(x, y)][0]; 3]));
+            assert_eq!(gray_line_input(&gray), line_input(&rgb));
+        }
     }
 
     #[test]

@@ -390,11 +390,15 @@ impl Scan<'_> {
             }
             stop()?;
         }
-        let quads = scanner
+        let detected = scanner
             .detector
-            .detect(photo)
+            .detect_words(photo)
             .map_err(ScanError::Processing)?;
         stop()?;
+        let quads = detected.quads;
+        let mut reader = reader;
+        reader.page_axis = detected.page_axis;
+        reader.measured_words = detected.measured;
         let recogniser = &scanner.recogniser;
         let margin = crate::phrase::CROP_MARGIN;
         #[cfg(feature = "extent-experiment")]

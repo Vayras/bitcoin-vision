@@ -240,6 +240,58 @@ fn local_prefix_survives_missing_track_without_inventing_a_grid() {
 }
 
 #[test]
+fn recovery_preserves_an_independently_read_word_after_its_label() {
+    let writing = WritingFrame::Local;
+    let mut grid = Grid::default();
+    let mut label = anchor(1, 10.);
+    label.split = Some((65., b(65., 10., 70., 30.)));
+    grid.install_local_prefixes(&[label], &[], writing);
+    let proposed = b(25., 10., 105., 30.).quad();
+    let verified_word = b(41., 10., 89., 30.).quad();
+    for (ordinal, expected) in [(1, 41.), (2, 65.)] {
+        let (bounded, _, _) =
+            grid.constrain_in(&proposed, writing, 0., None, Some((ordinal, verified_word)));
+        let actual = Bounds::of(&bounded);
+        assert!((actual.l - expected).abs() < 0.001);
+        assert!((actual.r - 130.).abs() < 0.001);
+    }
+}
+
+#[test]
+fn a_digit_shaped_first_letter_beside_a_numbered_margin_stays_in_the_word() {
+    let label = anchor(5, 10.);
+    let mut first_letter = anchor(6, 50.);
+    first_letter.bounds = b(50., 146., 16., 20.);
+    first_letter.split = Some((70., b(70., 145., 60., 24.)));
+    let mut grid = Grid::default();
+    grid.gutters.push((ColumnBounds {
+        intercept: 30., slope: 0., right: 180., right_slope: 0., top: 0., bottom: 250.,
+    }, 25.));
+    grid.install_local_prefixes(&[label, first_letter.clone()], &[], WritingFrame::Local);
+    assert!(grid.limits.is_empty());
+    grid.install_local_prefixes(&[anchor(4, 10.), first_letter], &[], WritingFrame::Local);
+    assert_eq!(grid.limits.len(), 1);
+}
+
+#[test]
+fn a_digit_read_inside_a_differently_numbered_word_cannot_cut_its_initial() {
+    let mut grid = Grid::default();
+    grid.row_support = vec![vec![Some(retention::Cell {
+        bounds: b(50., 10., 150., 70.),
+        ordinal: Some(11),
+    })]];
+    let mut prefix = anchor(9, 25.);
+    prefix.split = Some((86., b(86., 25., 94., 40.)));
+    prefix.bounds = b(58., 25., 18., 36.);
+    grid.install_local_prefixes(&[prefix.clone()], &[], WritingFrame::Local);
+    assert!(grid.limits.is_empty());
+
+    prefix.bounds = b(16., 25., 18., 36.);
+    grid.install_local_prefixes(&[prefix], &[], WritingFrame::Local);
+    assert_eq!(grid.limits.len(), 1);
+}
+
+#[test]
 fn local_prefix_does_not_promote_unsupported_dots_or_standalone_labels() {
     let mut standalone = anchor(12, 10.);
     let mut ambiguous = standalone.clone();
@@ -533,6 +585,31 @@ fn prefix_needs_a_real_gap_and_taller_following_ink() {
 }
 
 #[test]
+fn period_before_an_initial_letter_limits_the_label_cut() {
+    let mut ink = vec![vec![false; 100]; 50];
+    for (left, right, top, bottom) in [(5, 16, 11, 40), (54, 58, 12, 16),
+                                        (54, 58, 22, 40), (68, 80, 18, 40)] {
+        for row in &mut ink[top..bottom] {
+            row[left..right].fill(true);
+        }
+    }
+    let proposed = Bounds { l: 5., r: 58., t: 11., b: 40. };
+    assert!(confirmed_period_gap(ink.clone(), 1, proposed).is_none());
+    for row in &mut ink[36..40] {
+        row[20..23].fill(true);
+    }
+    assert!(confirmed_period_gap(ink.clone(), 2, proposed).is_none());
+    let (label, gap) = confirmed_period_gap(ink.clone(), 1, proposed).unwrap();
+    assert_eq!((label.l, label.r, gap), (5., 23., 31.));
+    ink[42][35..49].fill(true);
+    ink[42][50] = true;
+    let (label, gap) = confirmed_period_gap(ink.clone(), 1, proposed).unwrap();
+    assert_eq!((label.l, label.r, gap), (5., 23., 12.));
+    // The following tall stroke must actually be inside the original label crop.
+    assert!(confirmed_period_gap(ink, 1, Bounds { r: 52., ..proposed }).is_none());
+}
+
+#[test]
 fn crop_limit_survives_margin_and_rotated_repair_without_changing_height() {
     for angle in [0., 17., 90., 180., 270.] {
         let writing = WritingFrame::Page(test_direction(angle));
@@ -617,6 +694,7 @@ fn no_envelope_means_no_exclusion_and_boundary_straddlers_stay() {
         top_supported: true,
         bottom_supported: true,
         terminal_label: true,
+        isolated_after_complete_list: false,
     });
     assert_eq!(
         g.exclusion_read(
@@ -630,6 +708,14 @@ fn no_envelope_means_no_exclusion_and_boundary_straddlers_stay() {
         g.exclusion(&b(10., 220., 100., 40.).quad(), writing)
             .is_none()
     );
+    let footer = b(30., 400., 80., 20.).quad();
+    assert_eq!(g.exclusion_read(&footer, writing, Some("81e0aee1")), None);
+    g.envelopes[0].isolated_after_complete_list = true;
+    assert_eq!(
+        g.exclusion(&footer, writing),
+        Some("outside_supported_list_rows")
+    );
+    assert_eq!(g.exclusion(&b(110., 400., 80., 20.).quad(), writing), None);
     g.envelopes[0].bottom_supported = false;
     g.envelopes[0].terminal_label = false;
     assert!(

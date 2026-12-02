@@ -62,6 +62,44 @@ fn compact_prefix(mark: Bounds, word: Bounds, height: f32) -> bool {
         && mark.b > word.t
 }
 
+// Outside the measured dot span the edge is a prediction. A separator
+// through the centres of independently read numerals contradicts their
+// role as labels, even when the dots themselves were isolated correctly.
+fn exposes_numbered_labels(
+    old: ColumnBounds,
+    proposed: ColumnBounds,
+    span: [f32; 2],
+    anchors: &[Anchor],
+) -> bool {
+    let mut first = None;
+    for anchor in anchors {
+        let Some(ordinal) = anchor.ordinal else {
+            continue;
+        };
+        let b = anchor.bounds;
+        let y = b.y();
+        if anchor.split.is_some()
+            || y < old.top
+            || y > old.bottom
+            || (span[0]..=span[1]).contains(&y)
+        {
+            continue;
+        }
+        // Associate the numeral with the existing label margin. Several
+        // detector scales may independently return the same printed number.
+        if (b.r - old.left(y)).abs() < b.h()
+            && old.left(y) >= b.r - 0.25 * b.w()
+            && proposed.left(y) < (b.l + b.r) * 0.5
+        {
+            if first.is_some_and(|n| n != ordinal) {
+                return true;
+            }
+            first = Some(ordinal);
+        }
+    }
+    false
+}
+
 // The centre track locates labels; their measured edges determine the crop line.
 // Raw connected-component bounds measure ink extent; a compact-peak window
 // only locates a response and must not masquerade as the extent of a glyph.
@@ -141,10 +179,11 @@ pub(super) fn reconcile(
     writing: WritingFrame,
     guides: &mut Vec<(ColumnBounds, Value)>,
     decisions: &mut Option<DecisionTrace>,
-    anchored: bool,
-) {
+    anchors: &[Anchor],
+) -> HashMap<usize, (f32, f32)> {
+    let mut local_gaps = HashMap::new();
     if !writing.shared() {
-        return;
+        return local_gaps;
     }
     let _time = crate::timing::span("phrase.label_grid.dot_heatmap");
     let angle = writing.angle_or(0.);
@@ -166,7 +205,7 @@ pub(super) fn reconcile(
         .map(|b| b.h())
         .collect();
     if hs.len() < 2 {
-        return;
+        return local_gaps;
     }
     hs.sort_by(f32::total_cmp);
     let height = hs[hs.len() / 2];
@@ -174,7 +213,7 @@ pub(super) fn reconcile(
     // No tiny-text/background heatmap sweep. Bounds the search resolution and
     // keeps this pass within the scale for which its raster rules were tested.
     if !(12. ..=400.).contains(&(height * scale)) {
-        return;
+        return local_gaps;
     }
     let original_gray: GrayImage = photo.convert();
     let gray = image::imageops::resize(
@@ -338,7 +377,13 @@ pub(super) fn reconcile(
         // isolated compact mark in exactly the way a list dot is, and on a page
         // with no numbers at all two of them are enough to draw a gutter
         // through the writing they sit in.
-        let reason = if index.is_none() && !anchored {
+        let observed_span: [f32; 2] =
+            serde_json::from_value(track["observed_y_span"].clone()).unwrap();
+        let reason = if index.is_some()
+            && exposes_numbered_labels(old, c, observed_span.map(|y| y - oy), anchors)
+        {
+            "extrapolated_dot_edge_crosses_numbered_labels"
+        } else if index.is_none() && anchors.is_empty() {
             "isolated_marks_without_any_label_read_on_the_page"
         } else if index.is_none() && label_supports < 2 && compact_prefixes.len() < 2 {
             "isolated_marks_without_repeated_label_separation"
@@ -371,6 +416,33 @@ pub(super) fn reconcile(
         if reason != "applied" {
             continue;
         }
+        // A failed page-wide row fit does not invalidate a locally observed
+        // separator. Keep gaps only on a measured track corroborated by two
+        // numeric prefix reads, and only on rows with their own isolated dot.
+        let numbered_rows = supports
+            .iter()
+            .filter(|s| {
+                s["isolation"]["isolated"] == true
+                    && anchors.iter().any(|a| {
+                        a.ordinal.is_some()
+                            && a.split.is_some()
+                            && s["observation"].as_u64() == Some(a.source as u64)
+                    })
+            })
+            .count();
+        if numbered_rows >= 2 {
+            for support in &supports {
+                if support["isolation"]["isolated"] != true {
+                    continue;
+                }
+                if let (Some(id), Ok([l, r])) = (
+                    support["observation"].as_u64(),
+                    serde_json::from_value::<[f32; 2]>(support["gap"].clone()),
+                ) {
+                    local_gaps.insert(id as usize, (l - ox, r - ox));
+                }
+            }
+        }
         let index = index.unwrap_or_else(|| {
             let i = guides.len();
             guides.push((
@@ -401,13 +473,14 @@ pub(super) fn reconcile(
         }
     }
     if !applied {
-        return;
+        return local_gaps;
     }
     guides.sort_by(|(a, _), (b, _)| {
         a.left((a.top + a.bottom) / 2.)
             .total_cmp(&b.left((b.top + b.bottom) / 2.))
     });
     refresh_trailing_limits(guides, writing);
+    local_gaps
 }
 
 fn refresh_trailing_limits(guides: &mut [(ColumnBounds, Value)], writing: WritingFrame) {
@@ -637,7 +710,21 @@ mod tests {
             json!({"word_layout_members":[0,1,2,3],"label_gutter_width":60.,"rows":[]}),
         )];
         let mut trace = Some(DecisionTrace::default());
-        reconcile(&photo, &all, writing, &mut guides, &mut trace, true);
+        let anchors: Vec<_> = (0..2)
+            .map(|source| {
+                let bounds = Bounds::of(&writing.project(&all[source]));
+                Anchor {
+                    source,
+                    bounds,
+                    ordinal: Some(source as u32 + 1),
+                    literal: format!("{}.", source + 1),
+                    confidence: 1.,
+                    split: Some((172. - origin.0, bounds)),
+                }
+            })
+            .collect();
+        let gaps = reconcile(&photo, &all, writing, &mut guides, &mut trace, &anchors);
+        assert!(gaps.contains_key(&2), "third dot has its own source gap");
         assert_eq!(guides[0].1["dot_reconciliation"]["reason"], "applied");
         assert_eq!(guides[0].1["dot_reconciliation"]["status"], "evaluated");
         let cut = guides[0].0.intercept + origin.0;
@@ -654,7 +741,7 @@ mod tests {
             json!({"word_layout_members":[0,1,2,3],"label_gutter_width":60.,"rows":[]}),
         )];
         let mut trace = Some(DecisionTrace::default());
-        reconcile(&photo, &all, writing, &mut guarded, &mut trace, true);
+        reconcile(&photo, &all, writing, &mut guarded, &mut trace, &anchors);
         assert_eq!(guarded[0].1["dot_reconciliation"]["reason"], "applied");
         assert!(
             !guarded[0].1["dot_reconciliation"]["crossing_observations"]
@@ -666,14 +753,15 @@ mod tests {
         // A page that read a number somewhere can still find its gutter from
         // the geometry: the dots need not be readable themselves.
         let mut empty = Vec::new();
-        reconcile(&photo, &all, writing, &mut empty, &mut None, true);
+        let gaps = reconcile(&photo, &all, writing, &mut empty, &mut None, &anchors[..1]);
+        assert!(gaps.is_empty());
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].1["method"], "dot_track_boundary");
         // A page that read no number at all may not bootstrap one from marks.
         // An i-dot is isolated and compact in exactly the way a list dot is,
         // and page-29 drew a gutter through its own words from two of them.
         let mut unlabelled = Vec::new();
-        reconcile(&photo, &all, writing, &mut unlabelled, &mut None, false);
+        reconcile(&photo, &all, writing, &mut unlabelled, &mut None, &[]);
         assert!(unlabelled.is_empty());
     }
     #[test]

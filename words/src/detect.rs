@@ -12,6 +12,23 @@
 //! photo. This is the survey's post-processing (`detect_survey.py`),
 //! so the two agree polygon for polygon within a pixel.
 
+#[cfg(feature = "onnx")]
+mod coloured_fields;
+#[cfg(feature = "onnx")]
+pub(crate) use coloured_fields::fragmented_pen_word;
+#[cfg(feature = "onnx")]
+mod dotted_numbers;
+#[cfg(feature = "onnx")]
+mod ink_rows;
+#[cfg(feature = "onnx")]
+mod merged_lines;
+#[cfg(feature = "onnx")]
+mod numbered_rows;
+#[cfg(feature = "onnx")]
+mod printed_rules;
+#[cfg(feature = "onnx")]
+mod writing_lines;
+
 use std::path::Path;
 
 use image::{GrayImage, Luma, RgbImage};
@@ -74,6 +91,15 @@ pub(crate) fn intersects(a: &Quad, b: &Quad) -> bool {
     true
 }
 
+pub(crate) struct DetectedWords {
+    pub(crate) page_axis: Option<crate::page_frame::PageAxis>,
+    pub(crate) quads: Vec<Quad>,
+    /// Individual numbered words measured from the original pen components.
+    pub(crate) measured: Vec<Quad>,
+}
+
+/// The detector: the network, with one optimised plan per input shape
+/// it has seen, since tract fixes the shape at optimisation.
 /// The detector: the network, with one optimised plan per input shape
 /// it has seen, since tract fixes the shape at optimisation.
 #[cfg(feature = "onnx")]
@@ -119,6 +145,10 @@ impl Detector {
         ) -> Result<ProbabilityMap, String> {
             Err("the detector needs a build with penlock-scan's onnx feature".into())
         }
+    }
+
+    pub(crate) fn detect_words(&self, _photo: &RgbImage) -> Result<DetectedWords, String> {
+        Err("the detector needs a build with penlock-scan's onnx feature".into())
     }
 
     /// Refuses: no runtime in this build.
@@ -239,8 +269,275 @@ impl Detector {
 
     /// The text regions of the photo as quads in photo pixels.
     pub fn detect(&self, photo: &RgbImage) -> Result<Vec<Quad>, String> {
-        Ok(self.probability_map(photo)?.quads())
+        Ok(self.detect_words(photo)?.quads)
     }
+
+    pub(crate) fn detect_words(&self, photo: &RgbImage) -> Result<DetectedWords, String> {
+        let first = self.probability_map(photo)?.quads();
+        let mut finer = None;
+        let mut result = self.complete_photo_regions(photo, first, &mut finer)?;
+        if let Some(view) = printed_rules::detection_view(photo, &result.quads) {
+            let sx = photo.width() as f32 / view.width() as f32;
+            let sy = photo.height() as f32 / view.height() as f32;
+            let first = self.probability_map(&view)?.quads();
+            let mut corrected = self.complete_photo_regions(&view, first, &mut None)?;
+            for q in corrected.quads.iter_mut().chain(&mut corrected.measured) {
+                q.0 = q.0.map(|(x, y)| {
+                    (
+                        (x * sx).clamp(0., photo.width() as f32),
+                        (y * sy).clamp(0., photo.height() as f32),
+                    )
+                });
+            }
+            result = corrected;
+        }
+        if photo.width().max(photo.height()) > LIMIT {
+            result.page_axis = numbered_rows::finer_rows(self, photo, &mut result.quads, finer)?;
+        }
+        Ok(result)
+    }
+
+    fn complete_photo_regions(
+        &self,
+        photo: &RgbImage,
+        mut primary: Vec<Quad>,
+        finer: &mut Option<Vec<Quad>>,
+    ) -> Result<DetectedWords, String> {
+        // Downsampling changes the network response even on otherwise
+        // identical rows. Accept a second-scale region only in unclaimed
+        // space or when it fully contains a single very small fragment.
+        const SECOND_SCALE: u32 = 832;
+        if photo.width().max(photo.height()) > SECOND_SCALE {
+            let alternate = self.probability_map_with_limit(photo, SECOND_SCALE)?;
+            let proposals = supplement_regions(&mut primary, alternate.quads());
+            if !proposals.is_empty() {
+                let confirmation = self.probability_map_with_limit(photo, 1280)?.quads();
+                for (index, old, proposed) in proposals {
+                    if primary[index] == old
+                        && confirmation.iter().any(|q| same_word_extent(&proposed, q))
+                    {
+                        primary[index] = proposed;
+                    }
+                }
+                *finer = Some(confirmation);
+            }
+        }
+        // Resolve rows from the original contour while both words' ink
+        // is still available. A second detector pass can return only a
+        // fragment of each word even when it finds both row centres.
+        ink_rows::separate(photo, &mut primary);
+        let initial_rows = primary.clone();
+        merged_lines::separate(self, photo, &mut primary)?;
+        numbered_rows::detect(self, photo, &mut primary)?;
+        let measured = writing_lines::recover(photo, &mut primary);
+        coloured_fields::recover(photo, &mut primary);
+        // A recovered neighbouring line can now establish the local pitch
+        // for a contour that had insufficient evidence on the first pass.
+        if primary != initial_rows {
+            ink_rows::separate(photo, &mut primary);
+        }
+        Ok(DetectedWords {
+            page_axis: None,
+            quads: primary,
+            measured,
+        })
+    }
+}
+
+/// A second-scale contour can also describe a page heading, an ordinal or
+/// an isolated loop. Admit it as a missing row only between observed word
+/// bodies in the same column. Compare in page coordinates even on a turned
+/// photo, and use only the first detector pass for the supporting rows.
+#[cfg(any(test, feature = "onnx"))]
+fn between_word_rows(candidate: [f32; 4], primary: &[[f32; 4]]) -> bool {
+    let [l, t, r, b] = candidate;
+    let (w, h) = (r - l, b - t);
+    if h <= 0. || w <= 0. {
+        return false;
+    }
+    let y = (t + b) / 2.;
+    let mut rows = Vec::new();
+    let (mut nearby_above, mut nearby_below) = (false, false);
+    for &[pl, pt, pr, pb] in primary {
+        let (pw, ph) = (pr - pl, pb - pt);
+        if pw < 1.5 * ph || w < ph || r.min(pr) - l.max(pl) < 0.5 * w.min(pw) {
+            continue;
+        }
+        let dy = (pt + pb) / 2. - y;
+        let height = h.max(ph);
+        if dy.abs() < 0.5 * height {
+            if pw * ph >= w * h / 8. {
+                return false;
+            }
+            continue;
+        }
+        rows.push(dy);
+        if dy.abs() <= 4. * height {
+            nearby_above |= dy < 0.;
+            nearby_below |= dy > 0.;
+        }
+    }
+    if nearby_above && nearby_below {
+        return true;
+    }
+    // More than one consecutive row may be missing. Predict intermediate
+    // rows from the measured interval and from the bounding rows on *both*
+    // sides. Only interpolate where multiple observed row gaps agree.
+    rows.sort_by(f32::total_cmp);
+    let split = rows.partition_point(|dy| *dy < 0.);
+    if split == 0 || split == rows.len() {
+        return false;
+    }
+    let mut pitches: Vec<_> = rows
+        .windows(2)
+        .map(|p| p[1] - p[0])
+        .filter(|&gap| gap > h * 0.5)
+        .collect();
+    if pitches.len() < 3 {
+        return false;
+    }
+    pitches.sort_by(f32::total_cmp);
+    let pitch = pitches[pitches.len() / 2];
+    let tolerance = (h * 0.5).min(pitch / 4.);
+    if pitches
+        .iter()
+        .filter(|&&p| (p - pitch).abs() <= tolerance)
+        .count()
+        < 3
+    {
+        return false;
+    }
+    [-rows[split - 1], rows[split]].into_iter().all(|gap| {
+        let steps = (gap / pitch).round();
+        steps >= 1. && (gap - steps * pitch).abs() <= tolerance
+    })
+}
+
+/// A printed form can have a missing word at the very first or last row.
+/// A parallel rail of compact marks independently locates that row when the
+/// next two occupied rows also have marks on the same rail and at the same pitch.
+#[cfg(any(test, feature = "onnx"))]
+fn rail_supports_end_row(candidate: [f32; 4], primary: &[[f32; 4]]) -> bool {
+    let [left, top, right, bottom] = candidate;
+    let h = bottom - top;
+    let w = right - left;
+    if h <= 0. || w < 1.8 * h {
+        return false;
+    }
+    let mid = |r: &[f32; 4]| (r[1] + r[3]) / 2.;
+    let y = mid(&candidate);
+    let compact = |r: &[f32; 4]| {
+        let height = r[3] - r[1];
+        let width = r[2] - r[0];
+        height >= 0.32 * h && height <= 1.4 * h && (0.22 * height..1.75 * height).contains(&width)
+    };
+    let marks: Vec<_> = primary.iter().filter(|r| compact(r)).collect();
+    let rows: Vec<_> = primary
+        .iter()
+        .filter(|r| {
+            let (rw, rh) = (r[2] - r[0], r[3] - r[1]);
+            rw >= 1.7 * rh
+                && rh >= 0.32 * h
+                && rh <= 1.7 * h
+                && (r[0] - left).abs() < h
+                && right.min(r[2]) - left.max(r[0]) > 0.6 * w.min(rw)
+        })
+        .collect();
+    for &mark in &marks {
+        let dx = (mark[0] - right).max(left - mark[2]);
+        if !(0.0..w).contains(&dx) || (mid(mark) - y).abs() > 0.33 * h {
+            continue;
+        }
+        for &next in &rows {
+            let pitch = mid(next) - y;
+            if !(1.05 * h..3.5 * h).contains(&pitch.abs()) {
+                continue;
+            }
+            let on_rail = |step: f32| {
+                marks.iter().any(|m| {
+                    (m[0] - mark[0]).abs() < 0.45 * h
+                        && (mid(m) - mid(mark) - step * pitch).abs() < 0.23 * pitch.abs()
+                })
+            };
+            if on_rail(1.)
+                && on_rail(2.)
+                && rows
+                    .iter()
+                    .any(|r| (mid(r) - y - 2. * pitch).abs() < 0.23 * pitch.abs())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Both independent detector scales must locate the two ends and the
+// vertical band of the larger word before replacing a substantial fragment.
+#[cfg(any(test, feature = "onnx"))]
+fn same_word_extent(proposed: &Quad, other: &Quad) -> bool {
+    let f = crate::split::frame_of(proposed);
+    let local = |q: &Quad| {
+        crate::layout::bounds(&Quad(
+            q.0.map(|(x, y)| crate::split::turn(x - f.cx, y - f.cy, -f.angle)),
+        ))
+    };
+    let (a, b) = (local(proposed), local(other));
+    (0..4).all(|i| (a[i] - b[i]).abs() <= 0.30 * f.h)
+}
+
+#[cfg(any(test, feature = "onnx"))]
+fn supplement_regions(primary: &mut Vec<Quad>, alternate: Vec<Quad>) -> Vec<(usize, Quad, Quad)> {
+    let mut proposals = Vec::new();
+    let area = |q: &Quad| {
+        let [a, b, _, d] = q.0;
+        ((b.0 - a.0) * (d.1 - a.1) - (b.1 - a.1) * (d.0 - a.0)).abs()
+    };
+    let direction = crate::page_frame::PageAxis::from_detections(primary).direction(false);
+    let in_page = |q: &Quad| crate::layout::bounds(&direction.quad_to_page(q));
+    let supports: Vec<_> = primary.iter().map(in_page).collect();
+    for q in alternate {
+        let candidate = in_page(&q);
+        let supported_row = || {
+            between_word_rows(candidate, &supports) || rail_supports_end_row(candidate, &supports)
+        };
+        let mut overlaps = primary
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| intersects(p, &q));
+        match (overlaps.next(), overlaps.next()) {
+            (None, _) if supported_row() => primary.push(q),
+            (Some((i, fragment)), None) if area(fragment) < area(&q) / 2. => {
+                let inside = |(x, y): (f32, f32)| {
+                    (0..4).all(|j| {
+                        let (a, b) = (q.0[j], q.0[(j + 1) % 4]);
+                        (b.0 - a.0) * (y - a.1) >= (b.1 - a.1) * (x - a.0)
+                    })
+                };
+                if fragment.0.into_iter().all(inside) {
+                    if area(fragment) < area(&q) / 8. {
+                        if supported_row() {
+                            primary[i] = q;
+                        }
+                    } else {
+                        let old = in_page(fragment);
+                        let h = candidate[3] - candidate[1];
+                        let extends = (old[0] - candidate[0]).max(candidate[2] - old[2]);
+                        // An existing word-shaped contour already establishes this
+                        // row. Only the extension needs independent confirmation.
+                        if old[2] - old[0] >= 1.8 * (old[3] - old[1])
+                            && candidate[2] - candidate[0] > 2. * h
+                            && extends > 0.65 * h
+                        {
+                            proposals.push((i, *fragment, q));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    proposals
 }
 
 /// One probability per pixel of the resized photo.
@@ -402,7 +699,7 @@ fn unclipped(points: &[Point<f32>], d: f32) -> Vec<Point<f32>> {
 }
 
 /// The convex hull by monotone chain, counter-clockwise, no repeats.
-fn convex_hull(points: &[Point<f32>]) -> Vec<Point<f32>> {
+pub(crate) fn convex_hull(points: &[Point<f32>]) -> Vec<Point<f32>> {
     let mut pts: Vec<(f64, f64)> = points.iter().map(|p| (p.x as f64, p.y as f64)).collect();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     pts.dedup();
@@ -505,6 +802,66 @@ pub fn clockwise(mut pts: [(f32, f32); 4]) -> [(f32, f32); 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clipped_word_can_request_confirmation_without_neighbouring_labels() {
+        let rect = |x, y, w, h| Quad([(x, y), (x + w, y), (x + w, y + h), (x, y + h)]);
+        let body = rect(10., 12., 52., 12.);
+        let larger = rect(6., 7., 85., 24.);
+        let mut detections = vec![body];
+        assert_eq!(
+            supplement_regions(&mut detections, vec![larger]),
+            vec![(0, body, larger)]
+        );
+        assert_eq!(detections, vec![body]);
+        assert!(same_word_extent(&larger, &rect(8., 8., 80., 23.)));
+        assert!(!same_word_extent(&larger, &body));
+        detections.push(rect(70., 13., 10., 10.));
+        assert!(supplement_regions(&mut detections, vec![larger]).is_empty());
+    }
+
+    #[test]
+    fn end_row_requires_a_mark_and_two_matching_occupied_rows() {
+        let word = [42., 31., 87., 43.];
+        let rail = [
+            [110., 33., 119., 41.],
+            [110., 51., 120., 60.],
+            [111., 69., 121., 78.],
+        ];
+        let mut support = rail.to_vec();
+        support.extend([[43., 51., 72., 60.], [40., 69., 88., 78.]]);
+        assert!(rail_supports_end_row(word, &support));
+        assert!(!rail_supports_end_row(word, &support[1..]));
+        assert!(!rail_supports_end_row(word, &support[..4]));
+        assert!(!rail_supports_end_row([42., 14., 87., 26.], &support));
+    }
+
+    #[test]
+    fn second_scale_fills_an_unoccupied_word_row_in_the_observed_column() {
+        let above = [50., 10., 140., 30.];
+        let below = [48., 70., 145., 90.];
+        let candidate = [55., 40., 130., 60.];
+        assert!(between_word_rows(candidate, &[above, below]));
+        // Descenders and ascenders can make a short whole word nearly square.
+        assert!(between_word_rows([56., 32., 92., 64.], &[above, below]));
+        assert!(!between_word_rows(candidate, &[below]));
+        assert!(!between_word_rows([11., 40., 23., 60.], &[above, below]));
+        assert!(!between_word_rows(candidate, &[above, candidate, below]));
+        assert!(between_word_rows(
+            candidate,
+            &[above, [80., 49., 92., 54.], below]
+        ));
+    }
+
+    #[test]
+    fn sparse_detection_uses_measured_row_spacing_to_bridge_two_missing_words() {
+        let row = |y: f32| [50., y - 9., 150., y + 9.];
+        let supports = [row(10.), row(130.), row(170.), row(210.), row(250.)];
+        assert!(between_word_rows(row(50.), &supports));
+        assert!(between_word_rows(row(90.), &supports));
+        assert!(!between_word_rows(row(34.), &supports));
+        assert!(!between_word_rows(row(-30.), &supports));
+    }
 
     #[test]
     fn saved_map_preserves_geometry_and_rejects_invalid_data() {

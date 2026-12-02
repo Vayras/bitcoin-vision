@@ -97,7 +97,7 @@ class NewSeedBackupTest {
         flow.start(words)
         flow.finish(processing(flow), reading(words.reversed()))
         assertEquals(NewSeedStage.Review, flow.stage)
-        flow.chooseOrder(Order.NUMBERS) // not supplied by this scan
+        assertEquals(setOf(Order.COLUMNS, Order.ROWS), flow.availableOrders)
         assertNull(flow.consumeVerified())
         flow.chooseOrder(Order.ROWS)
         assertEquals(words, flow.consumeVerified())
