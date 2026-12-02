@@ -25,28 +25,21 @@ fn page() -> ScanOptions {
 fn a_scan_followed_from_another_thread_misses_nothing_and_ends_once() {
     let scanner = Scanner::bundled().unwrap();
     let (scan, state) = scanner.start(photo(), ScanOptions::default());
-    let (polled, outcome) = std::thread::scope(|scope| {
-        let follower = scope.spawn(|| {
-            let mut all = Vec::new();
-            let mut cursor = Cursor::default();
-            // A record that never ends fails here rather than hanging the suite.
-            let deadline = std::time::Instant::now() + Duration::from_secs(120);
-            loop {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the scan never ended its record"
-                );
-                let (new, at) = state.wait(cursor, Duration::from_millis(20));
-                cursor = at;
-                let ended = new.iter().any(Delta::is_terminal);
-                all.extend(new);
-                if ended {
-                    return all;
-                }
+    let mut polled = Vec::new();
+    let outcome = std::thread::scope(|scope| {
+        let runner = scope.spawn(|| scan.run());
+        let mut cursor = Cursor::default();
+        loop {
+            // Check before reading so a scan that returns during wait gets a final read.
+            let finished = runner.is_finished();
+            let (new, at) = state.wait(cursor, Duration::from_millis(20));
+            cursor = at;
+            polled.extend(new);
+            if finished || polled.last().is_some_and(Delta::is_terminal) {
+                break;
             }
-        });
-        let outcome = scan.run();
-        (follower.join().unwrap(), outcome)
+        }
+        runner.join().unwrap()
     });
 
     let Outcome::Finished(result) = outcome else {
@@ -54,7 +47,7 @@ fn a_scan_followed_from_another_thread_misses_nothing_and_ends_once() {
     };
     assert_eq!(result.found, Found::Page);
     assert_eq!(polled.iter().filter(|d| d.is_terminal()).count(), 1);
-    assert!(polled.last().unwrap().is_terminal());
+    assert!(matches!(polled.last(), Some(Delta::Finished(_))));
     assert!(matches!(
         polled[0],
         Delta::Work {
