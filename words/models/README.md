@@ -5,11 +5,17 @@
 | word-detector.onnx | Text-region proposals | RapidOCRv3.9.2 PP-OCRv4 Chinese/mobile detector export |
 | text-recogniser.onnx | Literal English OCR | RapidOCRv3.9.2 PP-OCRv4 English/mobile recogniser export |
 | text-recogniser.dict.txt | OCR class labels | Extracted from that recogniser's `character` metadata |
-| word-reference.onnx | English BIP39 classifier | Project-authored reference CNN; MIT OR Apache-2.0 |
+| word-reference.onnx | English BIP39 classifier | Project-authored reference CNN, weights stored compressed (see below); MIT OR Apache-2.0 |
 | word-reference.calibration | Bound thresholds / preprocessing | Thresholds bound to the classifier they were fitted for |
 
 No candidate models, training examples, benchmark photos, metrics tables or
 recogniser-hunt extras are bundled here.
+
+`word-reference.onnx` is the same network and weights as before, stored smaller:
+the first two convolutions' weights as FP16, the rest as per-output-channel
+INT8, each turned back into f32 by `Cast`/`Mul` nodes that tract folds when it
+loads the model. Its graph, input and output are unchanged, and so is the
+calibration apart from the digest that names it.
 
 These files are committed, so the commit says which bytes they are; nothing
 here repeats that in a digest. The two digests this repository does keep do a
