@@ -1,5 +1,19 @@
 import Foundation
 
+extension PhraseScan {
+    var readingOrder: Order {
+        switch initialOrder {
+        case .columns: return .columns
+        case .rows: return .rows
+        case .numbers:
+            // Older scans could put unread labels last. Accept only a physical traversal.
+            func kept(_ order: [UInt32]) -> [UInt32] { order.filter { !words[Int($0)].stray } }
+            let previous = kept(numbered)
+            return previous == kept(rows) && previous != kept(columns) ? .rows : .columns
+        }
+    }
+}
+
 extension Entry {
     /** The scanner's existing verdict, unless the person has replaced that read. */
     var needsAttention: Bool { source?.accepted == false && !corrected }

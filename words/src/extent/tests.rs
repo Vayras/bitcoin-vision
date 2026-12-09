@@ -106,6 +106,7 @@ fn scene_in(quads: Vec<Quad>, writing: WritingFrame) -> (PageLayout, PageScan, R
         .collect();
     let scan = PageScan {
         page_direction: None,
+        grid_traversal: None,
         width: 400,
         height: 300,
         sources: Vec::new(),
@@ -491,6 +492,7 @@ fn row_first_initial_policy_and_original_crops_survive_switching() {
         .collect();
     let mut scan = PageScan {
         page_direction: None,
+        grid_traversal: None,
         width: 400,
         height: 300,
         sources: Vec::new(),
@@ -855,6 +857,7 @@ fn inserting_an_expansion_reindexes_existing_native_join_links_and_both_choices(
     words[2].joined_from = Some([1, 3]);
     let mut scan = PageScan {
         page_direction: None,
+        grid_traversal: None,
         width: 400,
         height: 300,
         sources: Vec::new(),

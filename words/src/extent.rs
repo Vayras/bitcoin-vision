@@ -103,6 +103,18 @@ pub struct Report {
 }
 
 impl Report {
+    pub(crate) fn remap_word_indices(&mut self, inverse: &[usize]) {
+        for source in &mut self.sources {
+            source.word_index = inverse[source.word_index];
+        }
+        for trial in &mut self.trials {
+            for parent in &mut trial.parents {
+                *parent = inverse[*parent];
+            }
+            trial.selected = trial.selected.map(|i| inverse[i]);
+        }
+    }
+
     pub(crate) fn new(arm: Arm, audit: Audit) -> Self {
         Self {
             arm,
@@ -1048,14 +1060,7 @@ fn record_guard(scan: &mut PageScan, trial: &Trial, budget: &Budget) {
 }
 
 fn reindex(scan: &mut PageScan, report: &mut Report, progress: &mut Stage<'_>) {
-    let inverse = scan.reindex_words(progress);
-    for s in &mut report.sources {
-        s.word_index = inverse[s.word_index];
-    }
-    for t in &mut report.trials {
-        t.parents = t.parents.iter().map(|&p| inverse[p]).collect();
-        t.selected = t.selected.map(|p| inverse[p]);
-    }
+    report.remap_word_indices(&scan.reindex_words(progress));
 }
 
 #[cfg(test)]

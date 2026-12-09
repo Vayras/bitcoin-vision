@@ -18,8 +18,13 @@ then split and joined into one box per word.
 establish where the list is and what order it runs in: the rows a guide's
 numbers occupy bound its list, a guide may reach its words across blank paper
 but never across writing, and marks cannot invent a label column on a page
-whose numbers were never read. Reading order comes from that geometry. A
-checksum never chooses an order — it is an output, not permission to reorder.
+whose numbers were never read. The scanner groups the final retained word boxes
+into columns and rows. Both readings visit the words in each column from top
+to bottom and the words in each row from left to right. When the two traversals
+differ, observed item numbers can choose between reading across rows and
+reading down columns. Unread or
+conflicting labels leave the word where it was written. The scanner reports
+the checksum after choosing a traversal.
 
 **Cut once.** The final polygon is the area both models read: no padding, no
 second opinion about where the word was.

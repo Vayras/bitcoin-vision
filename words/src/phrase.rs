@@ -2,9 +2,8 @@
 //! polygons cut into words, each word cropped level without padding
 //! and read by the word model in one page direction,
 //! the page's item numbers found over the whole group and cut off by
-//! the run they make, and both reading
-//! orders kept beside the numbers', since pages are written down
-//! columns and along rows and geometry cannot say which. The
+//! the run they make. Words follow either columns or rows. Observed
+//! item numbers can distinguish the two traversals. The
 //! harness's `detect` and the phone's phrase scanner both call this,
 //! so they cannot drift apart.
 
@@ -24,17 +23,22 @@ use crate::split::{Split, binarise, split_columns, strip_rules, turn, upside_dow
 use crate::vocabulary::Word;
 use crate::words::{CANON_RULE, Verdict, WordModel};
 
+mod crop_fit;
 mod cuts;
 mod decisions;
 #[cfg(test)]
 mod direction_tests;
 mod evidence;
 mod grid;
+#[cfg(feature = "onnx")]
+pub(crate) use grid::separate_pen_outline;
+mod heading;
 #[doc(hidden)]
 pub mod history;
 mod labels;
+mod letter_loops;
 mod order_support;
-pub use order_support::OrderSupport;
+pub use order_support::{GridTraversal, OrderSupport};
 
 pub use decisions::DecisionTrace;
 pub use evidence::{CellSupport, LabelRead, MatchingRead, OriginalRead, WordEvidence};
@@ -287,6 +291,8 @@ pub struct PageScan {
     /// One generic-page writing decision, including empty-page fallbacks.
     /// None for registered sheets and historical/unrecorded stage constructors.
     pub page_direction: Option<crate::page_frame::PageDirection>,
+    /// The reading order used to assign cell ordinals on an enforced complete grid.
+    pub grid_traversal: Option<GridTraversal>,
     /// The photo's width.
     pub width: u32,
     /// The photo's height.
@@ -307,8 +313,6 @@ pub struct PageScan {
 /// The initial traversal to present, before a person changes the order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitialOrder {
-    /// Held item numbers take precedence over both geometric traversals.
-    Numbers,
     /// Supported rows, or an explicitly unverified row-order suggestion.
     Rows,
     /// Supported columns, identical traversals, or an unverified fallback.
@@ -319,7 +323,6 @@ impl InitialOrder {
     /// Stable name used by numeric stage diagnostics.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Numbers => "numbers",
             Self::Rows => "rows",
             Self::Columns => "columns",
         }
@@ -337,7 +340,7 @@ pub struct InitialTraversal {
     pub columns_pass: bool,
     /// Whether the kept row-order picks pass the checksum.
     pub rows_pass: bool,
-    /// Whether the kept number-order picks pass the checksum.
+    /// Checksum for the selected physical traversal on numbered pages, or columns otherwise.
     pub numbered_pass: bool,
     /// True when neither numbering nor geometry establishes the suggested order.
     pub requires_review: bool,
@@ -405,13 +408,13 @@ impl PageScan {
         inverse
     }
 
-    /// Numbering takes precedence; otherwise read the longer layout dimension.
+    /// Held labels may distinguish row-first from column-first reading. Unknown
+    /// or conflicting labels leave each word in its physical place.
     /// Checksum observations never select or certify a traversal.
     /// Checksum observations exclude strays; the chosen indices retain them.
     pub fn initial_traversal(&self) -> InitialTraversal {
         let columns: Vec<usize> = (0..self.words.len()).collect();
         let rows = self.by_rows();
-        let numbers = self.by_numbers();
         let passes = |order: &[usize]| {
             let words: Vec<Word> = order
                 .iter()
@@ -424,8 +427,8 @@ impl PageScan {
                 .collect();
             crate::vocabulary::checksum_ok(&words)
         };
-        let (columns_pass, rows_pass, numbered_pass) =
-            (passes(&columns), passes(&rows), passes(&numbers));
+        let columns_pass = passes(&columns);
+        let rows_pass = passes(&rows);
         let kept = |order: &[usize]| {
             order
                 .iter()
@@ -433,26 +436,28 @@ impl PageScan {
                 .filter(|&i| !self.words[i].stray)
                 .collect::<Vec<_>>()
         };
-        let quads: Vec<_> = self
-            .words
-            .iter()
-            .filter(|w| !w.stray)
-            .map(|w| w.quad.clone())
-            .collect();
-        let writing = self
-            .page_direction
-            .as_ref()
-            .map_or(WritingFrame::Local, |d| WritingFrame::Page(d.direction()));
-        let layout_support = OrderSupport::measure(&quads, writing);
-        let (order, requires_review, basis) = order_support::decide(
-            self.numbered(),
-            kept(&columns) == kept(&rows),
-            &layout_support,
-        );
+        let (layout_support, order, requires_review, basis) = if let Some(grid) = &self.grid_traversal {
+            (grid.support.clone(), grid.order, grid.requires_review, grid.basis)
+        } else {
+            let quads: Vec<_> = self.words.iter().filter(|w| !w.stray).map(|w| w.quad).collect();
+            let writing = self.page_direction.as_ref()
+                .map_or(WritingFrame::Local, |d| WritingFrame::Page(d.direction()));
+            let support = OrderSupport::measure(&quads, writing);
+            let observed = self.numbered().then(|| {
+                self.words.iter().map(|w| w.evidence.observed_number()).collect::<Vec<_>>()
+            });
+            let (order, review, basis) =
+                order_support::decide(&kept(&columns), &kept(&rows), observed.as_deref(), &support);
+            (support, order, review, basis)
+        };
+        let numbered_pass = if self.numbered() && order == InitialOrder::Rows {
+            rows_pass
+        } else {
+            columns_pass
+        };
         InitialTraversal {
             order,
             indices: match order {
-                InitialOrder::Numbers => numbers,
                 InitialOrder::Rows => rows,
                 InitialOrder::Columns => columns,
             },
@@ -472,16 +477,13 @@ impl PageScan {
         order
     }
 
-    /// The words' indices in the order the page's numbers give: the
-    /// numbered words by number, then the rest in column order. The
-    /// column order itself when the page is not numbered.
+    /// The selected geometric traversal for a numbered page, or columns otherwise.
     pub fn by_numbers(&self) -> Vec<usize> {
-        let mut numbered: Vec<usize> = (0..self.words.len())
-            .filter(|&i| self.words[i].number.is_some())
-            .collect();
-        numbered.sort_by_key(|&i| self.words[i].number);
-        numbered.extend((0..self.words.len()).filter(|&i| self.words[i].number.is_none()));
-        numbered
+        if self.numbered() {
+            self.initial_traversal().indices
+        } else {
+            (0..self.words.len()).collect()
+        }
     }
 
     /// Whether the page's numbers were read as a run.
@@ -504,7 +506,7 @@ impl PageScan {
             .collect()
     }
 
-    /// The kept words' indices in the numbers' order.
+    /// The kept words in the same geometric traversal as `by_numbers`.
     pub fn kept_numbers(&self) -> Vec<usize> {
         self.by_numbers()
             .into_iter()
@@ -590,6 +592,9 @@ pub fn trim_decision(raw: &str, raw2: Option<&str>) -> Trim {
 #[derive(Clone)]
 pub struct Reader {
     model: WordModel,
+    pub(crate) measured_words: Vec<Quad>,
+    /// Interior row proposals use the orientation established by their neighbours.
+    pub(crate) page_axis: Option<PageAxis>,
     calibration: Calibration,
     decision_trace: bool,
     photo_up: PhotoUp,
@@ -612,6 +617,8 @@ impl Reader {
         }
         Ok(Reader {
             model: WordModel::from_bytes(model)?,
+            measured_words: Vec::new(),
+            page_axis: None,
             calibration,
             decision_trace: false,
             photo_up: PhotoUp::Unknown,
@@ -743,7 +750,7 @@ fn prepare_inner(
     let assembled = reader
         .grid
         .as_ref()
-        .is_some_and(|g| g.compact_word(&effective));
+        .is_some_and(|g| g.compact_word(&effective) || g.measured_word(word));
     let mut prepared = prepare_frame_in(
         photo,
         &effective,
@@ -801,10 +808,17 @@ fn prepare_inner(
             "local_prefix_cut_disabled":true})
         });
     }
-    prepared.cell = reader
-        .grid
-        .as_ref()
-        .and_then(|g| g.word_cell(photo, &effective, reader.writing));
+    prepared.cell = reader.grid.as_ref().and_then(|g| {
+        g.word_cell(
+            photo,
+            if g.measured_word(word) {
+                word
+            } else {
+                &effective
+            },
+            reader.writing,
+        )
+    });
     DecisionTrace::push(&mut prepared.decisions, || {
         serde_json::json!({
         "rule":"grid_cell_support","status":"evaluated","support":prepared.cell.as_ref().map(evidence::CellSupport::to_json),
@@ -988,8 +1002,11 @@ fn prepare_frame_in(
             cut = if writing.shared()
                 && crate::numbering::dotted::prefix(&read.as_ref().unwrap().text).is_some()
             {
-                cuts::dotted_offset(
+                cuts::measured_prefix_offset(
+                    photo,
                     &crop,
+                    word,
+                    frame,
                     writing.frame_of(word),
                     &read.as_ref().unwrap().text,
                     &mut decisions,
@@ -1451,13 +1468,17 @@ fn read_words_inner(
 ) -> Result<(PageScan, Vec<FinalRegion>), String> {
     require_box_only(margin)?;
     let _words = crate::timing::span("phrase.total");
-    let page_direction = PageAxis::from_detections(quads).resolve(
-        photo,
-        reader.photo_up,
-        recogniser,
-        margin,
-        reader.decision_trace,
-    )?;
+    let page_direction = reader
+        .page_axis
+        .clone()
+        .unwrap_or_else(|| PageAxis::from_detections(quads))
+        .resolve(
+            photo,
+            reader.photo_up,
+            recogniser,
+            margin,
+            reader.decision_trace,
+        )?;
     let direction = page_direction.direction();
     let scoped_reader = Reader {
         writing: WritingFrame::Page(direction),
@@ -1469,7 +1490,7 @@ fn read_words_inner(
     let Segmentation {
         words: split_words,
         mut sources,
-    } = Segmentation::in_direction(photo, quads, direction);
+    } = Segmentation::with_measured_words(photo, quads, direction, &reader.measured_words);
     let mut input = crate::repair::Input::with_writing(&mut sources, margin, reader.writing);
     drop(split_words);
     // everything from here is in column order: prepared[k] is the box
@@ -1534,7 +1555,22 @@ fn read_words_inner(
             .map(|(i, q)| (i, q.clone()))
             .collect::<Vec<_>>();
         let mut groups = grid.cell_groups(photo, &ordinary, reader.writing, margin);
-        groups.extend(grid.compact_groups(photo, &ordinary, reader.writing));
+        let measured = grid.measured_groups(&ordinary);
+        if grid.measured_rows_present() {
+            let occupied: std::collections::HashSet<_> = measured
+                .iter()
+                .flat_map(|(ids, _)| ids.iter().copied())
+                .collect();
+            let remaining: Vec<_> = ordinary
+                .iter()
+                .copied()
+                .filter(|(id, q)| !occupied.contains(id) && !grid.measured_word(q))
+                .collect();
+            groups.extend(measured);
+            groups.extend(grid.compact_groups(photo, &remaining, reader.writing));
+        } else {
+            groups.extend(grid.compact_groups(photo, &ordinary, reader.writing));
+        }
         let original_quads = input.quads.clone();
         let original_sources = input.observations.clone();
         if let Some(parents) = input.coalesce_cells(&mut sources, reader.writing, &groups) {
@@ -1574,9 +1610,10 @@ fn read_words_inner(
     }
     scoped_reader.grid = label_grid;
     let reader = &scoped_reader;
+    let traversal = crate::repair::Traversal::for_recogniser(recogniser.map(Recogniser::preparation));
     progress.reading();
     let mut prepared = input.prepare_reserved_with(
-        crate::repair::Traversal::for_recogniser(recogniser.map(Recogniser::preparation)),
+        traversal,
         budget,
         &progress,
         |quad| {
@@ -1594,7 +1631,7 @@ fn read_words_inner(
     progress.checking();
 
     // the labels over the group, then the fit
-    let word_like: Vec<bool> = prepared
+    let (mut word_like, sure): (Vec<bool>, Vec<bool>) = prepared
         .iter_mut()
         .map(|p| {
             select(
@@ -1608,11 +1645,13 @@ fn read_words_inner(
                 DecisionTrace::push(&mut p.decisions, || serde_json::json!({
                     "rule":"cell_eligibility","status":"evaluated","recognition_word_like":recognised,
                     "geometry_supported":p.cell.is_some(),"eligible":recognised||p.cell.is_some()}));
-                recognised || p.cell.is_some()
+                (recognised || p.cell.is_some(), recognised && !s.check())
             })
             .map_err(|e| format!("word eligibility: {e}"))
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
     let candidates: Vec<Candidate> = prepared
         .iter()
         .zip(&word_like)
@@ -1645,7 +1684,7 @@ fn read_words_inner(
             labelled.observations[k].labels.push(label);
         }
     }
-    let grid_excluded: Vec<_> = prepared
+    let mut grid_excluded: Vec<_> = prepared
         .iter()
         .map(|p| {
             reader.grid.as_ref().and_then(|g| {
@@ -1679,9 +1718,95 @@ fn read_words_inner(
             eligible
         })
         .collect();
-    let far = crate::region::apart_in_observed(&layout, &region_words, |k, event| {
+    let mut far = crate::region::apart_in_observed(&layout, &region_words, &sure, |k, event| {
         DecisionTrace::push(&mut prepared[k].decisions, event);
     });
+    let grid_traversal = reader.grid.as_ref().and_then(|g| g.traversal.as_ref());
+    if far.iter().any(|&apart| apart) || word_like.contains(&false) {
+        let candidate = |i: &usize| !labelled.label_box[*i] && grid_excluded[*i].is_none();
+        let by_column: Vec<_> = (0..n).filter(candidate).collect();
+        let by_row: Vec<_> = layout.row_order().into_iter().filter(candidate).collect();
+        if let Some(order) = order_support::candidate_orders(grid_traversal, &by_column, &by_row).into_iter()
+            .find(|order| labelled.observed_complete_sequence(order))
+        {
+            for &i in order.iter() {
+                word_like[i] = true;
+                if far[i] {
+                    far[i] = false;
+                    DecisionTrace::push(&mut prepared[i].decisions, || serde_json::json!({
+                        "rule":"numbered_row_membership","status":"kept","basis":"complete_observed_label_sequence"
+                    }));
+                }
+            }
+        }
+    }
+    for (p, apart) in prepared.iter_mut().zip(&mut far) {
+        if *apart
+            && p.cell.as_ref().and_then(|c| c.ordinal).is_some_and(|n| {
+                reader
+                    .grid
+                    .as_ref()
+                    .is_some_and(|g| g.confirms_cell(n, &p.quad, reader.writing))
+            })
+        {
+            *apart = false;
+            DecisionTrace::push(
+                &mut p.decisions,
+                || serde_json::json!({"rule":"numbered_row_membership","status":"kept","basis":"localized_number_and_occupied_row"}),
+            );
+        }
+    }
+    let surface_candidates: Vec<_> = (0..n)
+        .filter(|&i| word_like[i] && !labelled.label_box[i] && !far[i] && grid_excluded[i].is_none())
+        .map(|i| (i, &prepared[i].crop))
+        .collect();
+    for i in crate::region::outside_contrasting_surface(&layout, &surface_candidates) {
+        if prepared[i].cell.is_none() && labelled.evidence[i].is_none() {
+            far[i] = true;
+            DecisionTrace::push(&mut prepared[i].decisions,
+                || serde_json::json!({"rule":"region_exclusion","status":"excluded","basis":"opposite_text_polarity_outside_complete_word_array","apart":true}));
+        }
+    }
+    let paper_companions = grid::paper_companions(&prepared, |k| {
+        word_like[k] && !labelled.label_box[k] && !far[k] && grid_excluded[k].is_none()
+    });
+    for &k in &paper_companions {
+        grid_excluded[k] = Some("paper_beside_occupied_cell");
+    }
+    let grid_extent = heading::occupied_grid_extent(
+        prepared
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| !paper_companions.contains(k))
+            .filter_map(|(_, p)| Some((p.cell.as_ref()?, &p.quad))),
+        reader.writing,
+    );
+    // Use the occupied grid to bound the phrase once each cell has a
+    // retained word. In particular, reading digits at the start of a
+    // header cannot give it a second claim on an already occupied row.
+    if let Some(grid) = grid_extent {
+        let complete = prepared.iter().enumerate().all(|(k, p)| {
+            if paper_companions.contains(&k) { return true; }
+            let retained = word_like[k] && !labelled.label_box[k] && !far[k] && grid_excluded[k].is_none();
+            if p.cell.as_ref().is_some_and(|c| c.row.is_some()) {
+                return retained;
+            }
+            // An independently numbered word beyond this sequence can be
+            // evidence for another column that the grid has yet to find.
+            !(retained && matches!(labelled.evidence[k].map(Evidence::label), Some(Label::Exact(n)) if n > grid.count))
+        });
+        if complete {
+            for (k, p) in prepared.iter().enumerate() {
+                if p.cell.as_ref().is_none_or(|c| c.row.is_none())
+                    && !labelled.label_box[k]
+                    && grid_excluded[k].is_none()
+                    && grid.outside(crate::layout::bounds(&reader.writing.project(&p.quad)))
+                {
+                    grid_excluded[k] = Some("outside_complete_numbered_grid");
+                }
+            }
+        }
+    }
     let unplaced: Vec<bool> = (0..n)
         .map(|k| labelled.label_box[k] || !word_like[k] || far[k] || grid_excluded[k].is_some())
         .collect();
@@ -1707,7 +1832,75 @@ fn read_words_inner(
         }
         eprintln!("trace columns={column_order:?} rows={row_order:?}");
     }
-    let numbering = labelled.numbering(&column_order, &row_order);
+    let fit_labels = |columns: &[usize], rows: &[usize]| {
+        let [first, second] = order_support::candidate_orders(grid_traversal, columns, rows);
+        labelled.numbering(first, second)
+    };
+    let mut numbering = fit_labels(&column_order, &row_order);
+    let mut above_list = heading::above_numbered_list(
+        &prepared.iter().map(|p| &p.quad).collect::<Vec<_>>(),
+        &prepared
+            .iter()
+            .map(|p| p.cell.is_none())
+            .collect::<Vec<_>>(),
+        &numbering,
+        reader.writing,
+    );
+    let measured_top = heading::measured_top(&labelled.observations, reader.writing)
+        .or(grid_extent.map(|grid| grid.top))
+        .or_else(|| {
+            heading::occupied_column_top(
+                column_order.iter().map(|&k| (k, prepared[k].quad)),
+                &labelled.observations,
+                &numbering,
+                reader.writing,
+            )
+        });
+    if let Some(top) = measured_top {
+        for (k, p) in prepared.iter().enumerate() {
+            let ys = reader.writing.project(&p.quad).0.map(|pt| pt.1);
+            let bottom = ys.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            // A sloped heading box can overlap the top corner of row one.
+            // Its centre must be above the entire occupied grid, and even
+            // its lowest corner must clear the centre of every word body.
+            let above_grid = grid_extent.is_some_and(|grid| {
+                ys.iter().sum::<f32>() * 0.25 < grid.top && bottom < grid.first_word_center
+            });
+            if p.cell.is_none()
+                && !labelled.label_box[k]
+                // A digit-shaped leading letter supplies no ordinal. Once
+                // measured rows establish the top of the list, it cannot
+                // make text wholly above that boundary a numbered word.
+                && matches!(labelled.evidence[k], None | Some(Evidence::Token(Label::Shaped)))
+                && (bottom < top || above_grid)
+            {
+                above_list[k] = true;
+            }
+        }
+    }
+    let remaining: Vec<_> = column_order
+        .iter()
+        .copied()
+        .filter(|&i| !above_list[i])
+        .collect();
+    if let Some(i) = heading::marginal_fingerprint(
+        &remaining,
+        &prepared,
+        &labelled.observations,
+        reader.writing,
+    ) {
+        far[i] = true;
+        DecisionTrace::push(&mut prepared[i].decisions, || {
+            serde_json::json!({
+                "rule":"marginal_fingerprint","other_observations":remaining.len()-1
+            })
+        });
+        let keep = |k: &usize| *k != i && !above_list[*k];
+        numbering = fit_labels(
+            &remaining.into_iter().filter(keep).collect::<Vec<_>>(),
+            &row_order.iter().copied().filter(keep).collect::<Vec<_>>(),
+        );
+    }
     let Labelled {
         evidence,
         label_box,
@@ -1727,14 +1920,18 @@ fn read_words_inner(
             });
         // a box left out by the group — a number on its own, or far
         // from the phrase — stays out; the box's own trim can only add
-        let excluded = label_box[k] || far[k] || grid_excluded[k].is_some();
+        let excluded = label_box[k] || far[k] || grid_excluded[k].is_some() || above_list[k];
         DecisionTrace::push(&mut p.decisions, || {
             serde_json::json!({
             "rule":"grid_exclusion", "status":"evaluated", "reason":grid_excluded[k],
             "excluded":grid_excluded[k].is_some(),
             "literal_alpha_tokens":p.read.as_ref().map(|r|r.text.split_whitespace().filter(|s|s.chars().any(char::is_alphabetic)).count()),
             "prose_min_tokens":2,"wide_line_ratio":1.5,"uncertainty_rows":0.5,
-            "top_prose_uncertainty_rows":0.0,"below_end_requires_prose_or_wide_line":true})
+            "top_prose_uncertainty_rows":0.0,"below_end_requires_prose_or_wide_line":grid_excluded[k] != Some("outside_complete_numbered_grid")})
+        });
+        DecisionTrace::push(&mut p.decisions, || {
+            serde_json::json!({"rule":"above_numbered_list", "status":"evaluated",
+                "excluded":above_list[k], "bound":"top_of_word_numbered_1","measured_row_top":measured_top})
         });
         let mut owned = std::mem::take(&mut observations[k]);
         let (narrowed_box, trim_stray) = cuts::apply(
@@ -1746,6 +1943,7 @@ fn read_words_inner(
             evidence[k],
             recogniser.is_some(),
             margin,
+            |crop| recogniser.expect("label cut requires recogniser").read(crop),
             |p, cut| {
                 progress.region(k, &p.quad, RegionState::Reading);
                 past(p, cut, reader, recogniser.expect("cut requires recogniser"))
@@ -1772,7 +1970,7 @@ fn read_words_inner(
             owned,
         )?;
         word.label = label_read[k].take();
-        word.apart = far[k] || grid_excluded[k].is_some();
+        word.apart = far[k] || grid_excluded[k].is_some() || above_list[k];
         word.column_rank = k;
         word.row_rank = row_rank[columns[k]];
         progress.settled(k, &word);
@@ -1783,6 +1981,7 @@ fn read_words_inner(
     debug_assert_eq!(out.len(), words.len());
     let mut scan = PageScan {
         page_direction: Some(page_direction),
+        grid_traversal: grid_traversal.cloned(),
         width: photo.width(),
         height: photo.height(),
         words: out,
@@ -1818,7 +2017,7 @@ fn read_words_inner(
         scan.reindex_words(&mut progress);
     }
     #[cfg(feature = "word-extent")]
-    if let Some(report) = extent {
+    if let Some(report) = extent.as_deref_mut() {
         // The ledger owns raw/part identity and the current original-word link.
         // Build extent's diagnostic snapshot from it, not a second reconstruction
         // based on which final words happen to be native joins.
@@ -1851,13 +2050,95 @@ fn read_words_inner(
     // Geometry repair and ownership have finished. Tightening must not change
     // which merge/recovery proposals ran. Re-read only the changed final boxes;
     // retain their identity, ordinality and keep state even if recognition worsens.
+    // The public crop can have been trimmed since segmentation. Use the
+    // recorded link to its undivided measured source: comparing the current
+    // corners loses this identity even after a subpixel trim.
+    let mut measured = std::collections::HashSet::new();
+    for source in &scan.sources {
+        if let [part] = source.parts() {
+            if part.quad == source.quad && reader.measured_words.contains(&source.quad) {
+                measured.extend(part.word_index);
+            }
+        }
+    }
+    let mut word_boxes = Vec::new();
+    let mut kept = Vec::new();
     for (index, word) in scan.words.iter_mut().enumerate().filter(|(_, w)| !w.stray) {
-        let (tight, decision) =
-            grid::ink_width::shrink(photo, &word.quad, reader.writing, reader.decision_trace);
-        if tight != word.quad {
-            let p = prepare_frame_in(
+        let (body, decision) = if measured.contains(&index) {
+            (word.quad, None)
+        } else {
+            grid::ink_width::shrink(photo, &word.quad, reader.writing, reader.decision_trace)
+        };
+        if let Some(event) = decision {
+            DecisionTrace::push(&mut word.evidence.decisions, || event);
+        }
+        word_boxes.push(body);
+        kept.push(index);
+    }
+    // Ownership decisions for the grid and number prefix have already been
+    // made. Only absorb a surviving extra contour; an independently numbered
+    // word or occupied cell keeps its slot, even if the handwriting touches.
+    let mut owners = letter_loops::owners(photo, reader.writing, &word_boxes, |i| {
+        let w = &scan.words[kept[i]];
+        w.number.is_none() && !w.geometry_owned() && w.label.is_none()
+    });
+    let numbered_fragments = letter_loops::numbered_fragments(reader.writing, &word_boxes, &scan.words, &kept);
+    for (i, &parent) in numbered_fragments.iter().enumerate() {
+        if parent.is_some() && !owners.contains(&Some(i)) {
+            owners[i] = parent;
+        }
+    }
+    for (i, parent) in owners.iter().enumerate() {
+        if let Some(p) = *parent {
+            word_boxes[p] = crate::joins::union_in(&word_boxes[p], &word_boxes[i], reader.writing);
+            let fragment = &mut scan.words[kept[i]];
+            let reason = if numbered_fragments[i] == Some(p) {
+                "repeated_numbered_word_fragment"
+            } else {
+                "connected_letter_fragment"
+            };
+            fragment.set_stray_recorded(true, "word_stroke_ownership", reason);
+            progress.settled(kept[i], fragment);
+        }
+    }
+    let mut kept: Vec<_> = kept
+        .into_iter()
+        .zip(&owners)
+        .filter_map(|(i, p)| p.is_none().then_some(i))
+        .collect();
+    let mut word_boxes: Vec<_> = word_boxes
+        .into_iter()
+        .zip(owners)
+        .filter_map(|(q, p)| p.is_none().then_some(q))
+        .collect();
+    let mut measured_joins = std::collections::HashSet::new();
+    while let Some(join) = crate::joins::split_row_word(photo, &word_boxes, reader.writing, &scan, &kept) {
+        let (left, right) = (join.owner, join.fragment);
+        if join.measured {
+            measured_joins.insert(kept[left]);
+        } else {
+            measured_joins.remove(&kept[left]);
+        }
+        word_boxes[left] = join.quad;
+        let fragment = kept.remove(right);
+        word_boxes.remove(right);
+        scan.words[fragment].set_stray_recorded(true, "word_stroke_ownership", "split_word_in_occupied_row");
+        progress.settled(fragment, &scan.words[fragment]);
+    }
+    let reader_boxes = crop_fit::fit(
+        photo, reader, &mut scan.words, &kept, &word_boxes, &measured, &measured_joins,
+    );
+    let changed: Vec<_> = kept
+        .into_iter()
+        .zip(reader_boxes)
+        .filter(|(i, q)| scan.words[*i].quad != *q)
+        .collect();
+    traversal.read_changes(
+        &changed,
+        |tight| {
+            prepare_frame_in(
                 photo,
-                &tight,
+                tight,
                 |crop| reader.model.read(crop),
                 recogniser.map(|r| move |crop: &GrayImage| r.read(crop)),
                 0.,
@@ -1867,7 +2148,10 @@ fn read_words_inner(
                 reader.writing,
                 None,
                 None,
-            )?;
+            )
+        },
+        |index, tight, p| {
+            let word = &mut scan.words[index];
             let selection = select(
                 p.read.as_ref().map(|r| r.text.as_str()),
                 None,
@@ -1875,6 +2159,18 @@ fn read_words_inner(
                 &reader.calibration.policy(),
             )
             .map_err(|e| format!("final box selection: {e}"))?;
+            if word.verdict() == Verdict::Accept
+                && selection.verdict() == Verdict::Uncertain
+                && word.pick() != Some(selection.word())
+                && cuts::loses_repeated_start(word, p.read.as_ref())
+            {
+                DecisionTrace::push(&mut word.evidence.decisions, || serde_json::json!({
+                    "rule":"retain_repeated_word_start", "retained_quad":word.quad.0,
+                    "proposed_quad":tight.0, "retained_read":word.raw.as_ref().map(|r| &r.text),
+                    "proposed_read":p.read.as_ref().map(|r| &r.text),
+                }));
+                return Ok(());
+            }
             word.quad = p.quad;
             word.crop = p.crop;
             word.ranked = p.ranked;
@@ -1883,11 +2179,56 @@ fn read_words_inner(
             word.selection = Some(selection);
             word.evidence.matching = None;
             DecisionTrace::append(&mut word.evidence.decisions, p.decisions);
-            progress.read_word(index, &word);
+            progress.read_word(index, word);
+            Ok(())
+        },
+    )?;
+    for i in crate::region::outside_photographed_page(photo, &scan.words, reader.writing) {
+        let word = &mut scan.words[i];
+        word.apart = true;
+        word.set_stray_recorded(true, "region_exclusion", "contrasting_surface_around_final_crop");
+        progress.settled(i, word);
+    }
+    if let Some(i) = heading::trimmed_marginal_fingerprint(&scan.words, reader.writing) {
+        let word = &mut scan.words[i];
+        word.apart = true;
+        word.set_stray_recorded(true, "marginal_fingerprint", "original_read_before_prefix_cut");
+        progress.settled(i, word);
+    }
+    if let Some((marker, ordinal, order)) = labels::settled_number_track(&scan, reader.writing) {
+        let word = &mut scan.words[marker];
+        let literal = word.raw.as_ref().unwrap().text.clone();
+        let label = LabelRead {
+            corners: word.quad.0, literal: literal.clone(), origin: "beside".into(),
+            ordinal: Some(ordinal), ambiguous: false,
+            dotted: literal.trim_end().ends_with('.'),
+        };
+        word.set_stray_recorded(true, "standalone_label", "final_numeral_on_observed_label_track");
+        progress.settled(marker, word);
+        let owner = &mut scan.words[order[ordinal as usize - 1]];
+        owner.label = Some(literal);
+        owner.evidence.labels.push(label);
+        let mut numbers = vec![None; scan.words.len()];
+        for (slot, &i) in order.iter().enumerate() {
+            let number = Some(slot as u32 + 1);
+            numbers[i] = number;
+            if scan.words[i].number != number {
+                let word = &mut scan.words[i];
+                DecisionTrace::push(&mut word.evidence.decisions, || serde_json::json!({
+                    "rule":"number_in_complete_observed_array", "previous":word.number, "number":number
+                }));
+                word.number = number;
+                progress.settled(i, word);
+            }
         }
-        if let Some(event) = decision {
-            DecisionTrace::push(&mut word.evidence.decisions, || event);
-        }
+        scan.numbering = Numbering::Held {
+            numbers, count: order.len() as u32, missing: vec![], out_of_place: vec![], unresolved: vec![],
+        };
+    }
+    let _remap = scan.settle_reading_order(reader.writing, &mut progress);
+    #[cfg(feature = "word-extent")]
+    if let (Some(report), Some(inverse)) = (extent, _remap) {
+        report.remap_word_indices(&inverse);
     }
     let regions = progress.into_regions();
     history::terminal(&mut scan, &regions, "scan_return");
@@ -2062,52 +2403,71 @@ mod tests {
     }
 
     #[test]
-    fn a_page_s_orders_follow_its_numbers_when_it_has_them() {
-        let word = |number: Option<u32>, stray: bool| WordBox {
-            quad: Quad([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]),
-            crop: GrayImage::new(1, 1),
-            ranked: Vec::new(),
-            selection: None,
-            column_rank: 0,
-            row_rank: 0,
-            turned: false,
-            raw: None,
-            evidence: Default::default(),
-            narrowed: false,
-            stray,
-            number,
-            label: None,
-            apart: false,
-            joined_from: None,
-            expanded_from: Vec::new(),
-        };
-        let scan = PageScan {
+    fn missing_labels_keep_their_words_in_place_in_both_traversals() {
+        // When the first two labels are unresolved and the next ten
+        // read 3 through 12, both traversals read the single column top to bottom.
+        let mut words: Vec<_> = (0..12)
+            .map(|i| {
+                let y = i as f32 * 20.;
+                let quad = Quad([(0., y), (55., y), (55., y + 10.), (0., y + 10.)]);
+                let mut word = WordBox::read_at(quad);
+                word.column_rank = i;
+                word.row_rank = i;
+                if i >= 2 {
+                    word.number = Some(i as u32 + 1);
+                    word.evidence.labels.push(LabelRead {
+                        corners: quad.0,
+                        literal: (i + 1).to_string(),
+                        origin: "beside".into(),
+                        ordinal: word.number,
+                        dotted: true,
+                        ambiguous: false,
+                    });
+                }
+                word
+            })
+            .collect();
+        let mut stray = words[2].clone();
+        stray.row_rank = 0;
+        stray.column_rank = words.len();
+        stray.stray = true;
+        words.push(stray);
+        let mut scan = PageScan {
             page_direction: None,
-            width: 1,
-            height: 1,
+            grid_traversal: None,
+            width: 100,
+            height: 240,
             sources: Vec::new(),
             join_trials: Vec::new(),
-            words: vec![
-                word(Some(2), false),
-                word(None, false),
-                word(Some(1), true),
-                word(Some(3), false),
-            ],
             numbering: Numbering::Held {
-                numbers: vec![Some(2), None, Some(1), Some(3)],
-                count: 3,
-                missing: Vec::new(),
+                numbers: words.iter().map(|w| w.number).collect(),
+                count: 12,
+                missing: vec![1, 2],
                 out_of_place: Vec::new(),
                 unresolved: Vec::new(),
             },
+            words,
         };
-        assert_eq!(scan.by_numbers(), vec![2, 0, 3, 1]);
-        assert_eq!(scan.kept_numbers(), vec![0, 3, 1]);
-        assert!(scan.numbered());
         let initial = scan.initial_traversal();
-        assert_eq!(initial.order, InitialOrder::Numbers);
-        assert_eq!(initial.indices, vec![2, 0, 3, 1]); // includes the stray
-        assert!(!initial.numbered_pass); // held numbers still take precedence
+        assert_eq!(initial.order, InitialOrder::Columns);
+        assert_eq!(initial.basis, "same_retained_traversal");
+        assert_eq!(scan.by_numbers(), (0..13).collect::<Vec<_>>());
+        assert_eq!(scan.kept_numbers(), (0..12).collect::<Vec<_>>());
+
+        // Transpose two rows. Only actual, unambiguous observations may vote.
+        scan.words[2].row_rank = 3;
+        scan.words[3].row_rank = 2;
+        // A conflicting position estimated by a grid cannot erase the actual numeral.
+        scan.words[2].number = Some(8);
+        assert_eq!(scan.initial_traversal().basis, "held_numbers");
+        scan.words[2].evidence.labels[0].ambiguous = true;
+        assert_eq!(scan.initial_traversal().basis, "longest_dimension_first");
+        scan.words[2].evidence.labels[0].ambiguous = false;
+        scan.words[2].evidence.conflict = true;
+        assert_eq!(scan.initial_traversal().basis, "longest_dimension_first");
+        scan.words[2].evidence.conflict = false;
+        scan.words[2].evidence.labels.clear();
+        assert_eq!(scan.initial_traversal().basis, "longest_dimension_first");
     }
 
     #[test]
@@ -2118,7 +2478,13 @@ mod tests {
                 crop: GrayImage::new(1, 1),
                 ranked: vec![(if i == 0 { 3 } else { 0 }, 1.0)],
                 selection: Some(
-                    select(None, None, &[(if i == 0 { 3 } else { 0 }, 1.0)], &crate::hybrid::Policy::FIXED).unwrap(),
+                    select(
+                        None,
+                        None,
+                        &[(if i == 0 { 3 } else { 0 }, 1.0)],
+                        &crate::hybrid::Policy::FIXED,
+                    )
+                    .unwrap(),
                 ),
                 column_rank: i,
                 row_rank: if i == 0 { 11 } else { i - 1 },
@@ -2141,6 +2507,7 @@ mod tests {
         words.push(stray);
         let mut scan = PageScan {
             page_direction: None,
+            grid_traversal: None,
             width: 1,
             height: 1,
             sources: Vec::new(),
@@ -2183,12 +2550,26 @@ mod tests {
         assert!(!scan.numbered());
         assert_eq!(scan.initial_traversal(), initial);
         scan.words[0].ranked = vec![(0, 1.0)];
-        scan.words[0].selection =
-            Some(select(None, None, &scan.words[0].ranked, &crate::hybrid::Policy::FIXED).unwrap()); // neither traversal passes
+        scan.words[0].selection = Some(
+            select(
+                None,
+                None,
+                &scan.words[0].ranked,
+                &crate::hybrid::Policy::FIXED,
+            )
+            .unwrap(),
+        ); // neither traversal passes
         assert_eq!(scan.initial_traversal().order, InitialOrder::Columns);
         scan.words[11].ranked = vec![(3, 1.0)];
-        scan.words[11].selection =
-            Some(select(None, None, &scan.words[11].ranked, &crate::hybrid::Policy::FIXED).unwrap());
+        scan.words[11].selection = Some(
+            select(
+                None,
+                None,
+                &scan.words[11].ranked,
+                &crate::hybrid::Policy::FIXED,
+            )
+            .unwrap(),
+        );
         for (i, word) in scan.words.iter_mut().enumerate() {
             word.row_rank = i;
         }

@@ -29,23 +29,15 @@ final class BackupReading {
         func words(_ indices: [UInt32]) -> [String] {
             indices.map { scan.words[Int($0)] }.filter { !$0.stray }.map(\.read)
         }
-        var orders: [Order: [String]] = [.columns: words(scan.columns), .rows: words(scan.rows)]
-        if case .held = scan.numbering { orders[.numbers] = words(scan.numbered) }
-        let initial: Order
-        switch scan.initialOrder {
-        case .columns: initial = .columns
-        case .rows: initial = .rows
-        case .numbers: initial = .numbers
-        }
+        let orders: [Order: [String]] = [.columns: words(scan.columns), .rows: words(scan.rows)]
         func entryList(_ indices: [UInt32]) -> [Entry] {
             indices.filter { !scan.words[Int($0)].stray }.map {
                 let source = scan.words[Int($0)].reviewSource()
                 return Entry(id: Int($0), word: source.read, source: source, checked: false, number: source.number)
             }
         }
-        var entries: [Order: [Entry]] = [.columns: entryList(scan.columns), .rows: entryList(scan.rows)]
-        if orders[.numbers] != nil { entries[.numbers] = entryList(scan.numbered) }
-        return BackupReading(sequences: orders, initial: initial, requiresOrderReview: scan.orderRequiresReview,
+        let entries: [Order: [Entry]] = [.columns: entryList(scan.columns), .rows: entryList(scan.rows)]
+        return BackupReading(sequences: orders, initial: scan.readingOrder, requiresOrderReview: scan.orderRequiresReview,
                              entries: entries, frame: PhotoFrame(width: Int(scan.width), height: Int(scan.height)))
     }
 }

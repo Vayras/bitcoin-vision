@@ -266,6 +266,7 @@ mod tests {
     fn page() -> PageScan {
         PageScan {
             page_direction: None,
+            grid_traversal: None,
             width: 100,
             height: 80,
             words: vec![word(50., false), word(0., true), word(20., false)],

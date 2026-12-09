@@ -86,6 +86,30 @@ pub struct WordEvidence {
 }
 
 impl WordEvidence {
+    /// An inferred grid position cannot confirm or veto a photographed numeral.
+    pub(super) fn observed_number(&self) -> Option<u32> {
+        if self.conflict {
+            return None;
+        }
+        let mut reads = self.labels.iter().filter(|l| !l.ambiguous).filter_map(|l| l.ordinal);
+        let n = reads.next()?;
+        ((1..=24).contains(&n) && reads.all(|other| other == n)).then_some(n)
+    }
+
+    /// The whole crop and the isolated prefix independently identified the same
+    /// dotted number. A classifier-approved trim alone can cut a real letter.
+    pub(super) fn confirmed_prefix_cut(&self) -> Option<&OriginalRead> {
+        let original = self.original.as_ref()?;
+        let prefix = crate::numbering::dotted::prefix(&original.raw.text)?;
+        let Label::Exact(number) = prefix.label() else {
+            return None;
+        };
+        self.labels
+            .iter()
+            .any(|l| l.origin == "token" && l.dotted && l.ordinal == Some(number))
+            .then_some(original)
+    }
+
     /// Diagnostic serialization shared by CLI consumers. Original crop pixels
     /// are exported separately as original_crop, not fabricated from this box.
     pub fn to_json(&self) -> serde_json::Value {

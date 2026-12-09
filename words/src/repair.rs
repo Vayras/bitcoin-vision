@@ -21,7 +21,7 @@ pub(crate) struct Input {
     rescue: Vec<bool>,
 }
 
-/// Whether the reserved reads may be regrouped, or must follow input order.
+/// Whether independent word reads can run concurrently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Traversal {
     /// A concrete recogniser arm keeps an LRU of compiled plans keyed by crop
@@ -45,6 +45,55 @@ impl Traversal {
             Some(_) => Self::InInputOrder,
         }
     }
+
+    fn workers(self, reads: usize) -> usize {
+        match self {
+            Self::Grouped { workers } if !crate::inference_limit::scope_active() => {
+                effective_workers(workers, reads)
+            }
+            _ => 1,
+        }
+    }
+
+    /// Only the final, changed crops enter this pass. Read a bounded batch
+    /// independently, then publish its results in the original scan order.
+    pub(crate) fn read_changes<T: Send>(
+        self,
+        changes: &[(usize, Quad)],
+        read: impl Fn(&Quad) -> Result<T, String> + Sync,
+        mut publish: impl FnMut(usize, Quad, T) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let workers = self.workers(changes.len());
+        if workers <= 1 {
+            for &(index, quad) in changes {
+                publish(index, quad, read(&quad)?)?;
+            }
+            return Ok(());
+        }
+        let cancellation = bitcoin_vision_core::scan::current();
+        for batch in changes.chunks(workers) {
+            std::thread::scope(|scope| {
+                let mut pending = Vec::with_capacity(batch.len());
+                for (index, quad) in batch {
+                    let handle =
+                        scope.spawn(|| on_read_worker(cancellation.as_ref(), || read(quad)));
+                    pending.push((*index, *quad, handle));
+                }
+                let mut outcome = Ok(());
+                for (index, quad, handle) in pending {
+                    let (result, samples) = handle.join().expect("word reader panicked");
+                    crate::timing::absorb(samples);
+                    outcome = outcome.and_then(|()| {
+                        let value = result?;
+                        bitcoin_vision_core::scan::check().map_err(|e| e.to_string())?;
+                        publish(index, quad, value)
+                    });
+                }
+                outcome
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl Input {
@@ -62,7 +111,7 @@ impl Input {
         }
         let mut owner = vec![None; self.quads.len()];
         for (g, (members, _)) in groups.iter().enumerate() {
-            assert!(members.len() >= 2);
+            assert!(!members.is_empty());
             for &i in members {
                 assert!(!self.rescue[i] && owner[i].is_none());
                 owner[i] = Some(g);
@@ -364,25 +413,18 @@ impl Input {
         let mut pass = Pass::new(self.quads.len());
         // A failed mask cannot justify cutting a prefix off the rescue.
         // Whole-read textual label evidence still reaches normal numbering.
-        let workers = match traversal {
-            #[cfg(any(test, feature = "scan-profile"))]
-            Traversal::InInputOrder => {
-                crate::timing::read_workers(1);
-                for (k, (quad, &rescue)) in self.quads.iter().zip(&self.rescue).enumerate() {
-                    pass.run(k, quad, progress, &display, || {
-                        read(quad, !rescue, rescue.then_some(&mut *budget))
-                    });
-                }
-                return pass.finish();
+        #[cfg(any(test, feature = "scan-profile"))]
+        if traversal == Traversal::InInputOrder {
+            crate::timing::read_workers(1);
+            for (k, (quad, &rescue)) in self.quads.iter().zip(&self.rescue).enumerate() {
+                pass.run(k, quad, progress, &display, || {
+                    read(quad, !rescue, rescue.then_some(&mut *budget))
+                });
             }
-            Traversal::Grouped { workers } => workers,
-        };
+            return pass.finish();
+        }
         let ordinary: Vec<(usize, &Quad)> = self.ordinary().collect();
-        let workers = if crate::inference_limit::scope_active() {
-            1
-        } else {
-            effective_workers(workers, ordinary.len())
-        };
+        let workers = traversal.workers(ordinary.len());
         crate::timing::read_workers(workers.max(1));
         if workers > 1 {
             read_at_once(workers, &ordinary, &mut pass, progress, &display, &read);
@@ -557,51 +599,42 @@ fn read_at_once<T: Send + crate::progress::Provisional>(
 ) {
     let next = AtomicUsize::new(0);
     let shared = Mutex::new(pass);
-    let samples = Mutex::new(Vec::new());
     let cancellation = bitcoin_vision_core::scan::current();
+    let read_next = || {
+        while let Some(&(index, quad)) = ordinary.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let shown = display(quad);
+            if !shared
+                .lock()
+                .expect("a read cannot poison the pass")
+                .begin(index, &shown, progress)
+            {
+                continue;
+            }
+            let result = read(quad, true, None);
+            shared
+                .lock()
+                .expect("a read cannot poison the pass")
+                .record(index, &shown, progress, result);
+        }
+    };
     std::thread::scope(|scope| {
+        let mut pending = Vec::with_capacity(workers);
         for _ in 0..workers {
-            scope.spawn(|| {
-                let _cancellable = cancellation.as_ref().map(|c| c.enter());
-                // A worker's timings belong to the scan, not to the thread that
-                // happened to run them.
-                let _returned = ReturnSamples(&samples);
-                loop {
-                    let Some(&(index, quad)) = ordinary.get(next.fetch_add(1, Ordering::Relaxed))
-                    else {
-                        return;
-                    };
-                    let shown = display(quad);
-                    if !shared
-                        .lock()
-                        .expect("a read cannot poison the pass")
-                        .begin(index, &shown, progress)
-                    {
-                        continue;
-                    }
-                    let result = read(quad, true, None);
-                    shared
-                        .lock()
-                        .expect("a read cannot poison the pass")
-                        .record(index, &shown, progress, result);
-                }
-            });
+            pending.push(scope.spawn(|| on_read_worker(cancellation.as_ref(), &read_next)));
+        }
+        for handle in pending {
+            let ((), samples) = handle.join().expect("word reader panicked");
+            crate::timing::absorb(samples);
         }
     });
-    for taken in samples.into_inner().expect("a read cannot poison the pass") {
-        crate::timing::absorb(taken);
-    }
 }
 
-/// Hands a worker's timings back however the worker leaves.
-struct ReturnSamples<'a>(&'a Mutex<Vec<crate::timing::Drained>>);
-
-impl Drop for ReturnSamples<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut samples) = self.0.lock() {
-            samples.push(crate::timing::drain());
-        }
-    }
+fn on_read_worker<T>(
+    cancellation: Option<&bitcoin_vision_core::scan::Cancellation>,
+    read: impl FnOnce() -> T,
+) -> (T, crate::timing::Drained) {
+    let _cancellable = cancellation.map(|c| c.enter());
+    (read(), crate::timing::drain())
 }
 
 pub(crate) fn unions(

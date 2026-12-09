@@ -374,18 +374,11 @@ final class SheetViewModel {
         case .none:
             numbers = .none
         }
-        let order: Order
-        switch result.initialOrder {
-        case .numbers: order = .numbers
-        case .rows: order = .rows
-        case .columns: order = .columns
-        }
         return PhraseDraft(
             boxes: result.words.map { $0.reviewSource() },
             columns: result.columns.map { Int($0) },
             rows: result.rows.map { Int($0) },
-            order: order,
-            byNumber: result.numbered.map { Int($0) },
+            order: result.readingOrder,
             numbers: numbers,
             listNumbered: result.listNumbered,
             orderRequiresReview: result.orderRequiresReview

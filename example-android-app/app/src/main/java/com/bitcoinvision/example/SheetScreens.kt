@@ -424,11 +424,9 @@ fun ReviewScreen(
                             Text("Highlighted: word ${selected + 1}", modifier = Modifier.testTag("photo-selection"))
                         }
                     }
-                    // a word sheet's fields have one order; a page has two,
-                    // and a third when its numbers were read as a run
                     if (scan.layout == Layout.PAGE) {
                         Spacer(Modifier.height(4.dp))
-                        val orders = Order.entries.filter { it != Order.NUMBERS || draft.numbered }
+                        val orders = Order.entries
                         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                             orders.forEachIndexed { i, order ->
                                 SegmentedButton(
@@ -439,7 +437,6 @@ fun ReviewScreen(
                                 ) {
                                     Text(
                                         when (order) {
-                                            Order.NUMBERS -> "By number"
                                             Order.COLUMNS -> "Down columns"
                                             Order.ROWS -> "Across rows"
                                         },
@@ -465,8 +462,6 @@ fun ReviewScreen(
                     number = i + 1,
                     entry = entry,
                     showCrop = false,
-                    // by number, a row is named by the number written beside it
-                    label = if (draft.order == Order.NUMBERS) entry.number?.let { "$it." } ?: "–" else "${i + 1}.",
                     onClick = {
                         highlightedSource = null
                         viewModel.highlighted = entry.source?.let { entry.id }
@@ -730,7 +725,6 @@ internal fun WordRow(
     entry: Entry,
     showCrop: Boolean,
     onClick: () -> Unit,
-    label: String = "$number.",
     expectedWord: String? = null,
     acknowledged: Boolean = false,
 ) {
@@ -745,7 +739,7 @@ internal fun WordRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            label,
+            "$number.",
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.widthIn(min = 32.dp).testTag("row-$number-label"),

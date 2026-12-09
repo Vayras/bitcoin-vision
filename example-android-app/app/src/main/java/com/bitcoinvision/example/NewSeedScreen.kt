@@ -114,7 +114,6 @@ private fun BackupWordReview(model: NewSeedViewModel, onCancel: () -> Unit, onCo
                         FilterChip(selected = model.order == order, onClick = { model.chooseOrder(order) },
                             modifier = Modifier.testTag("order-${order.name.lowercase()}"),
                             label = { Text(when (order) {
-                                Order.NUMBERS -> "By detected numbers"
                                 Order.COLUMNS -> "Down columns"
                                 Order.ROWS -> "Across rows"
                             }) })
