@@ -14,8 +14,11 @@ recogniser-hunt extras are bundled here.
 `word-reference.onnx` is the same network and weights as before, stored smaller:
 the first two convolutions' weights as FP16, the rest as per-output-channel
 INT8, each turned back into f32 by `Cast`/`Mul` nodes that tract folds when it
-loads the model. Its graph, input and output are unchanged, and so is the
-calibration apart from the digest that names it.
+loads the model. tract folds a constant only while the result stays within 4 MiB,
+so the final fully connected layer is stored as four 512-output pieces joined by a
+`Concat`; the products are the same, and nothing is rebuilt per inference. Its
+input and output are unchanged, and so is the calibration apart from the digest
+that names it.
 
 These files are committed, so the commit says which bytes they are; nothing
 here repeats that in a digest. The two digests this repository does keep do a

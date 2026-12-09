@@ -1,7 +1,7 @@
 temperature=1.95
 min_prob=0.3
 min_margin=0.8
-model_sha256=1179f541caa2db3287e6e178a5877e9d235a070366e90aa46f40b009dfd65566
+model_sha256=63e85cba65e3c2bb8c5b98ca96782a3ecaf27d2293728d76a9196bdbfe155976
 canon_rule=stretch-fill-v2
 prior=flat
 decision_temperature=1.25
